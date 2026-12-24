@@ -67,13 +67,54 @@ test('maintenance HTTP keeps CSRF, schema, version and repository boundaries', a
     assert.equal(page.rules[0].version, 2);
     const history = (await app.inject({ url: `${ruleUrl}/history`, headers })).json();
     assert.equal(history.versions.length, 2);
-    assert.equal(page.automaticExecutionAvailable, false);
+    assert.equal(page.automaticExecutionAvailable, true);
+    assert.deepEqual(page.automaticExecutionKinds, ['issue']);
     assert.equal(
       (await app.inject({ method: 'POST', url: `${url}/refresh`, headers: auth })).statusCode,
       200,
     );
     assert.equal(
       (await app.inject({ url: `${url}/observations/missing`, headers })).statusCode,
+      404,
+    );
+    assert.equal(
+      (
+        await app.inject({
+          method: 'POST',
+          url: `${url}/observations/missing/retry`,
+          headers,
+        })
+      ).statusCode,
+      403,
+    );
+    assert.equal(
+      (
+        await app.inject({
+          method: 'POST',
+          url: `${url}/observations/missing/retry`,
+          headers: auth,
+        })
+      ).statusCode,
+      404,
+    );
+    assert.equal(
+      (
+        await app.inject({
+          method: 'POST',
+          url: `${url}/observations/missing/reconcile-reply`,
+          headers,
+        })
+      ).statusCode,
+      403,
+    );
+    assert.equal(
+      (
+        await app.inject({
+          method: 'POST',
+          url: `${url}/observations/missing/reconcile-reply`,
+          headers: auth,
+        })
+      ).statusCode,
       404,
     );
     const other = f.store.createRepo({

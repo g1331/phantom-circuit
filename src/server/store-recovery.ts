@@ -150,7 +150,7 @@ export function recover(ctx: StoreContext): RecoveryItem[] {
       });
   const steers = ctx.list('operation').filter((operation) => operation.kind === 'steer');
   for (const m of ctx.list('message'))
-    if ((m.role === 'user' || m.origin) && m.status === 'running') {
+    if ((m.role === 'user' || m.origin || m.maintenanceOrigin) && m.status === 'running') {
       const operation = steers.find((op) => op.clientUserMessageId === m.id);
       if (operation && ['pending', 'uncertain'].includes(operation.status)) {
         ctx.updateMessage(m.id, {

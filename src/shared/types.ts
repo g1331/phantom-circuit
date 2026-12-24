@@ -1,4 +1,5 @@
 import type { ExternalMessageOrigin } from './intake.ts';
+import type { MaintenanceAuthorization } from './maintenance.ts';
 import type { PriorityChange } from './priority.ts';
 
 export type Stage =
@@ -132,6 +133,7 @@ export interface ImageAttachment {
 }
 export interface Message {
   origin?: ExternalMessageOrigin;
+  maintenanceOrigin?: MaintenanceAuthorization;
   timelineOrder?: number;
   id: string;
   projectId: string;
@@ -204,6 +206,7 @@ export interface Task {
     section?: 'repository' | 'engineering' | 'delivery';
   };
   issueOrigin?: { kind: 'external'; inputId: string; assessmentId: string };
+  maintenanceOrigin?: MaintenanceAuthorization;
   retrospectiveChecked?: boolean;
   id: string;
   projectId: string;

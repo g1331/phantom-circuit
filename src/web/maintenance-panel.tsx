@@ -3,7 +3,7 @@ import type { MaintenancePage } from '../shared/maintenance.ts';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
 import { useWhen } from './work-list.tsx';
-import { MaintenanceRuleForm } from './maintenance-rule-form.tsx';
+import { MaintenanceRuleForm, maintenanceModeKey } from './maintenance-rule-form.tsx';
 import { MaintenanceObservationRow } from './maintenance-observation.tsx';
 import { MaintenanceHistory } from './maintenance-history.tsx';
 
@@ -48,6 +48,7 @@ export function MaintenancePanel({ repoId }: { repoId: string }) {
     setPage(result);
     setAdding(false);
   }
+  const automaticKinds = page?.automaticExecutionKinds ?? ['issue'];
   return (
     <section className="maintenance-panel" aria-label={t('maintenance.title')}>
       <header className="maintenance-heading">
@@ -64,15 +65,27 @@ export function MaintenancePanel({ repoId }: { repoId: string }) {
           </button>
         </p>
       )}
-      {adding && <MaintenanceRuleForm repoId={repoId} onSaved={saved} />}
+      {adding && (
+        <MaintenanceRuleForm
+          repoId={repoId}
+          automaticKinds={automaticKinds}
+          onSaved={saved}
+        />
+      )}
       {page?.rules.length === 0 && !adding && <p>{t('maintenance.empty')}</p>}
       {page?.rules.map((rule) => (
         <details className="maintenance-rule" key={rule.id}>
           <summary>
-            <strong>{rule.name}</strong> · v{rule.version} · {t(`maintenance.${rule.mode}`)}
+            <strong>{rule.name}</strong> · v{rule.version} · {t(`maintenance.${rule.kind}`)} ·{' '}
+            {t(maintenanceModeKey(rule.mode, rule.kind, automaticKinds))}
           </summary>
-          <MaintenanceRuleForm repoId={repoId} rule={rule} onSaved={saved} />
-          <MaintenanceHistory rule={rule} />
+          <MaintenanceRuleForm
+            repoId={repoId}
+            rule={rule}
+            automaticKinds={automaticKinds}
+            onSaved={saved}
+          />
+          <MaintenanceHistory rule={rule} automaticKinds={automaticKinds} />
         </details>
       ))}
       <header className="maintenance-heading">
@@ -96,7 +109,9 @@ export function MaintenancePanel({ repoId }: { repoId: string }) {
         <MaintenanceObservationRow
           key={record.id}
           record={record}
+          automaticKinds={automaticKinds}
           currentVersion={page.rules.find((rule) => rule.ruleId === record.ruleId)?.version}
+          onChanged={() => load()}
         />
       ))}
       {page && (

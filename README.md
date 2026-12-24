@@ -51,6 +51,16 @@ The Workbench source row shows whether receiving is off, awaiting its first read
 
 Engineering completion and result-reply delivery are recorded separately. In input details, check **Source reply**: **Reply sent** confirms delivery and **Open original** links to the posted reply; **Reply queued**, **Reply needs reconciliation** and **Reply unavailable** retain their respective pending or unresolved outcomes. Use **Reconcile reply** for an uncertain send. **Conversation** (**Chat** on narrow screens), also reached through **New request**, remains a secondary request and discussion channel.
 
+### Proactive Issue maintenance rules
+
+Under **Workbench → Sources**, each authorized repository can define named, versioned **Maintenance rules** with `off`, `observe` (default), or `auto` mode, an exact Issue label or workflow name, a minimum inactivity window, and a written **Permitted scope**.
+
+- **Off** performs no inferred candidate reads or automatic admission.
+- **Observe** records candidate evidence, condition-by-condition judgments, and the rule's proposed scope without creating Tasks, Runs, or GitHub writes.
+- **Auto (Issues)** evaluates matching open, unassigned, human-authored Issues against the rule's written permitted scope through the existing coordinator and M2 owner lifecycle. Out-of-scope Issues record a local no-action judgment with zero unsolicited GitHub comments. In-scope Issues create at most one Task bound to the original Issue (preserving its authored body without creating a duplicate Issue), run validation, independent review, and fixed-revision host merge, and post one confirmed result reply back to the original Issue. Uncertain reply writes use the Operation ledger and expose **Reconcile reply** before retrying.
+- **Rule changes & pauses**: Editing a rule appends an immutable version and invalidates in-flight assessments; downgrading to `observe`/`off` or narrowing selector/age/scope halts continuation and pending external actions without erasing history or lifting a team pause or individual user Task pause.
+- **Default-branch CI rules**: CI rules can be observed and saved with `auto`, but remain observation-only (zero execution or outbound writes) until default-branch CI auto-repair lands. Explicit admitted Issue requests and Web requests remain available in every mode.
+
 ### Develop and debug
 
 After `npm ci`, start the backend and the frontend dev server together:

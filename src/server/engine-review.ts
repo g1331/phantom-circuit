@@ -202,8 +202,10 @@ export function launchReview(
     }
     run = claimed;
   } catch (error) {
-    host.block(task.id, host.pauseReason(error));
-    void host.track(host.incidentForTask(task, error, `review:${axis}`));
+    const maintenanceHold =
+      error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_');
+    if (!host.store.task(task.id).pausedByUser) host.block(task.id, host.pauseReason(error));
+    if (!maintenanceHold) void host.track(host.incidentForTask(task, error, `review:${axis}`));
     host.mergeBusy.delete(marker);
     return;
   }
@@ -405,7 +407,9 @@ export async function runReview(
       });
     })
     .catch(async (error) => {
-      await host.incidentForRun(run, error, `review:${axis}`);
+      const maintenanceHold =
+        error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_');
+      if (!maintenanceHold) await host.incidentForRun(run, error, `review:${axis}`);
       throw error;
     });
 }

@@ -46,14 +46,25 @@ export function workNodes(
     (run) => run.role === 'dev' && !run.purpose && !run.ownerMessageId,
   );
   const inputId = entry?.input.id ?? task.issueOrigin?.inputId;
+  const maintenance = task.maintenanceOrigin;
   const issue = entry?.input.number ?? task.issue;
   const nodes: FlowNode[] = [
     {
       key: 'source',
       label: 'flow.source',
-      detail: inputId ? `GitHub #${issue}` : t('flow.sourceWeb'),
+      detail: inputId
+        ? `GitHub #${issue}`
+        : maintenance
+          ? maintenance.kind === 'issue'
+            ? `GitHub #${maintenance.issue?.number ?? issue}`
+            : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}`
+          : t('flow.sourceWeb'),
       tone: 'neutral',
-      href: inputId ? routeHref({ page: 'input', projectId: task.projectId, inputId }) : undefined,
+      href: inputId
+        ? routeHref({ page: 'input', projectId: task.projectId, inputId })
+        : maintenance
+          ? routeHref({ page: 'sources', projectId: task.projectId })
+          : undefined,
     },
   ];
   if (entry)

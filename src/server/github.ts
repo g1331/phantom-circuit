@@ -1,5 +1,10 @@
 import type { SourceReply } from '../shared/intake.ts';
-import { readMaintenanceCandidates } from './maintenance-github.ts';
+import type { MaintenanceReply } from '../shared/maintenance.ts';
+import {
+  findMaintenanceReply,
+  maintenanceReplyBinding,
+  readMaintenanceCandidates,
+} from './maintenance-github.ts';
 import {
   resolveActor,
   readIssues,
@@ -29,7 +34,7 @@ import {
   pullRequestTitle,
   pullRequestRequirements,
 } from './task-naming.ts';
-import { issueFree } from '../shared/task-history.ts';
+import { hasImportedIssue, issueFree } from '../shared/task-history.ts';
 
 /** The identity fields reconciliation needs; GitHub returns them on every PR resource. */
 interface PullRef {
@@ -256,6 +261,64 @@ export class GitHub {
   }
   async readMaintenanceCandidates(repo: Repo, kinds: Set<'issue' | 'ci'>) {
     return readMaintenanceCandidates(this.intakePage.bind(this), repo, kinds);
+  }
+  async deliverMaintenanceReply(reply: MaintenanceReply, assertAllowed: () => void) {
+    const repo = this.store.repo(reply.repoId);
+    return this.operation(
+      `maintenance-reply:${reply.id}`,
+      'maintenance-reply',
+      () => findMaintenanceReply(this.api.bind(this), this.intakePage.bind(this), repo, reply),
+      async () => {
+        assertAllowed();
+        this.authorize(repo);
+        return sourceCommentSchema.parse(
+          await this.api<unknown>(
+            `repos/${repo.github}/issues/${reply.targetNumber}/comments`,
+            'POST',
+            { body: reply.body },
+          ),
+        );
+      },
+      maintenanceReplyBinding(reply),
+    );
+  }
+  async reconcileMaintenanceReply(reply: MaintenanceReply) {
+    const key = `maintenance-reply:${reply.id}`;
+    const operation = this.store.get('operation', key);
+    if (!operation || !['pending', 'uncertain'].includes(operation.status))
+      throw new Fault('回复不需要核对', 409);
+    const found = await findMaintenanceReply(
+      this.api.bind(this),
+      this.intakePage.bind(this),
+      this.store.repo(reply.repoId),
+      reply,
+    );
+    const current = this.store.get('operation', key)!;
+    if (!describesOperation(operation, current)) throw new Fault('回复操作已变化，请重新核对', 409);
+    this.store.transaction(() =>
+      this.store.put(
+        'operation',
+        key,
+        found
+          ? { ...current, status: 'done', result: found }
+          : {
+              ...current,
+              reconciliation: {
+                id: id(),
+                actor: 'user',
+                at: now(),
+                verdict: 'absent',
+                evidence: '完整读取原讨论全部分页，未找到固定维护回复标记及正文',
+                taskRevision: maintenanceReplyBinding(reply),
+                observedOperation: {
+                  status: current.status,
+                  error: current.error,
+                  attempt: current.attempt ?? 0,
+                },
+              },
+            },
+      ),
+    );
   }
   async deliverSourceReply(reply: SourceReply, assertAllowed: () => void) {
     const repo = this.store.repo(reply.repoId);
@@ -600,7 +663,7 @@ export class GitHub {
   }
   async publishIssue(task: Task): Promise<any> {
     if (this.skipIssue(task)) return;
-    if (task.issueOrigin) {
+    if (hasImportedIssue(task)) {
       this.store.assertTaskExecutable(task.id);
       return this.readImportedIssue(task);
     }
@@ -1154,7 +1217,7 @@ export class GitHub {
   }
   async reviseIssue(task: Task) {
     if (this.skipIssue(task)) return;
-    if (task.issueOrigin) {
+    if (hasImportedIssue(task)) {
       this.store.assertTaskExecutable(task.id);
       return this.readImportedIssue(task);
     }
@@ -1191,35 +1254,42 @@ export class GitHub {
     ) as string;
   }
   private async readImportedIssue(task: Task) {
-    const input = task.issueOrigin && this.store.get('sourceInput', task.issueOrigin.inputId);
-    if (!input) throw new Fault('原 Issue 来源不存在', 409);
-    this.store.sourceAuthority(task.sourceMessageId, task.projectId, task.repoId);
+    const authority = this.store.sourceAuthority(task.sourceMessageId, task.projectId, task.repoId);
+    let expected: { nodeId: string; number: number; url: string } | undefined;
+    if (task.issueOrigin) {
+      const input = this.store.get('sourceInput', task.issueOrigin.inputId);
+      if (!input) throw new Fault('原 Issue 来源不存在', 409);
+      expected = { nodeId: input.nativeId, number: input.number, url: input.url };
+    } else if (task.maintenanceOrigin?.kind === 'issue' && task.maintenanceOrigin.issue) {
+      if (authority.maintenance?.auth.observationId !== task.maintenanceOrigin.observationId)
+        throw new Fault('维护任务授权绑定不一致', 409);
+      expected = task.maintenanceOrigin.issue;
+    }
+    if (!expected) throw new Fault('原 Issue 来源不存在', 409);
     const issue = importedIssueSchema.parse(
       await this.api<unknown>(`repos/${this.store.repo(task.repoId).github}/issues/${task.issue}`),
     );
     if (
       issue.id !== task.issueDatabaseId ||
-      issue.node_id !== input.nativeId ||
-      issue.number !== input.number ||
-      issue.html_url !== input.url
+      issue.node_id !== expected.nodeId ||
+      issue.number !== expected.number ||
+      issue.html_url !== expected.url
     )
       throw new Fault('原 Issue 身份已变化', 409);
     return issue;
   }
   async completeIssue(task: Task) {
     if (this.skipIssue(task)) return;
-    if (task.issueOrigin) {
+    if (hasImportedIssue(task)) {
       const authority = this.store.sourceAuthority(
         task.sourceMessageId,
         task.projectId,
         task.repoId,
       );
-      if (
-        task.stage !== 'done' ||
-        !task.completion ||
-        task.control !== 'active' ||
-        authority.external?.assessment.disposition.status !== 'accepted'
-      )
+      const accepted = task.issueOrigin
+        ? authority.external?.assessment.disposition.status === 'accepted'
+        : authority.maintenance?.observation.execution === 'accepted';
+      if (task.stage !== 'done' || !task.completion || task.control !== 'active' || !accepted)
         throw new Fault('原请求尚未完整完成，不能关闭 Issue', 409);
       const check = () => {
         const current = this.store.task(task.id);
@@ -1228,13 +1298,20 @@ export class GitHub {
           current.projectId,
           current.repoId,
         );
+        const currentAccepted = current.issueOrigin
+          ? currentAuthority.external?.assessment.disposition.status === 'accepted'
+          : currentAuthority.maintenance?.observation.execution === 'accepted';
         if (
           this.store.project(task.projectId).admissionPaused ||
           current.control !== 'active' ||
           current.stage !== 'done' ||
-          currentAuthority.external?.assessment.disposition.status !== 'accepted'
+          !currentAccepted
         )
           throw new Fault('团队或任务已暂停', 409);
+        if (current.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(current.maintenanceOrigin, 'external_write', {
+            taskId: current.id,
+          });
         this.authorize(this.store.repo(task.repoId));
       };
       check();
@@ -1705,6 +1782,10 @@ export class GitHub {
   async merge(task: Task) {
     const repo = this.store.repo(task.repoId);
     this.authorize(repo);
+    if (task.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+        taskId: task.id,
+      });
     const pr = await this.pull(task);
     if (pr.merged) return pr;
     if (pr.head.sha !== task.head || pr.base.sha !== task.base)
@@ -1721,6 +1802,11 @@ export class GitHub {
         return x.merged ? x : undefined;
       },
       async () => {
+        const current = this.store.task(task.id);
+        if (current.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(current.maintenanceOrigin, 'external_write', {
+            taskId: current.id,
+          });
         const response = await this.api(`repos/${repo.github}/pulls/${task.pr}/merge`, 'PUT', {
           sha: task.head,
           merge_method: 'squash',

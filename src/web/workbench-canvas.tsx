@@ -10,7 +10,7 @@ import { CanvasConnections } from './canvas-connections.tsx';
 function origin(row: FlowRow) {
   return row.kind === 'input'
     ? `github:${row.entry.input.repoId}`
-    : row.task.issueOrigin
+    : row.task.issueOrigin || row.task.maintenanceOrigin
       ? `github:${row.task.repoId}`
       : 'web';
 }

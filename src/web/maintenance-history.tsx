@@ -1,10 +1,21 @@
 import { useState } from 'react';
-import type { MaintenanceHistory as History, MaintenanceRule } from '../shared/maintenance.ts';
+import type {
+  MaintenanceHistory as History,
+  MaintenanceKind,
+  MaintenanceRule,
+} from '../shared/maintenance.ts';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
 import { useWhen } from './work-list.tsx';
+import { maintenanceModeKey } from './maintenance-rule-form.tsx';
 
-export function MaintenanceHistory({ rule }: { rule: MaintenanceRule }) {
+export function MaintenanceHistory({
+  rule,
+  automaticKinds = ['issue'],
+}: {
+  rule: MaintenanceRule;
+  automaticKinds?: readonly MaintenanceKind[];
+}) {
   const { t, host } = useLocale();
   const when = useWhen();
   const [history, setHistory] = useState<History>();
@@ -43,7 +54,8 @@ export function MaintenanceHistory({ rule }: { rule: MaintenanceRule }) {
       {history?.versions.map((version) => (
         <article key={version.id}>
           <h4>
-            v{version.version} · {when(version.createdAt)} · {t(`maintenance.${version.mode}`)}
+            v{version.version} · {when(version.createdAt)} ·{' '}
+            {t(maintenanceModeKey(version.mode, version.kind, automaticKinds))}
           </h4>
           <p>
             {version.name} · {t(`maintenance.${version.kind}`)} · {version.selector}

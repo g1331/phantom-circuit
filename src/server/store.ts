@@ -1,4 +1,5 @@
 import type { SourceInput, SourceReply } from '../shared/intake.ts';
+import type { MaintenanceAuthorization } from '../shared/maintenance.ts';
 import {
   priorityValues,
   type PriorityLevel,
@@ -12,6 +13,7 @@ import {
 import { DatabaseSync } from 'node:sqlite';
 import {
   externalDeliveryNotice,
+  hasImportedIssue,
   issueFree,
   taskAttention,
 } from '../shared/task-history.ts';
@@ -38,6 +40,7 @@ import * as storeInstructions from './store-instructions.ts';
 import * as storeIncidents from './store-incidents.ts';
 import * as storeScheduling from './store-scheduling.ts';
 import * as storeRecovery from './store-recovery.ts';
+import * as storeMaintenance from './store-maintenance.ts';
 import type {
   InstructionSuggestion,
   ConversationPage,
@@ -116,6 +119,10 @@ export class Store {
       updateMessage: (key, patch) => this.updateMessage(key, patch),
       sourceAuthority: (messageId, projectId, repoId) =>
         this.sourceAuthority(messageId, projectId, repoId),
+      revalidateMaintenanceAuthority: (auth, phase, options) =>
+        this.revalidateMaintenanceAuthority(auth, phase, options),
+      assertMaintenanceAuthority: (auth, phase, options) =>
+        this.assertMaintenanceAuthority(auth, phase, options),
       rebindIncidentAssessment: (incidentId, previousRunId, successorRunId) =>
         this.rebindIncidentAssessment(incidentId, previousRunId, successorRunId),
       updateIncident: (keyOrProject, patchOrKey, maybePatch) =>
@@ -277,7 +284,12 @@ export class Store {
     ).map((x) => JSON.parse(x.body));
   }
   put<K extends keyof Entities>(kind: K, key: string, value: Entities[K]) {
-    if (kind === 'sourceInput' || kind === 'inputIdentity') {
+    if (
+      kind === 'sourceInput' ||
+      kind === 'inputIdentity' ||
+      kind === 'maintenanceCandidate' ||
+      kind === 'maintenanceRule'
+    ) {
       const previous = this.get(kind, key);
       if (previous && JSON.stringify(previous) !== JSON.stringify(value))
         throw new Fault('外部输入证据不可修改', 409);
@@ -576,13 +588,13 @@ export class Store {
       projects: this.list('project'),
       repos: this.list('repo'),
       tasks: this.list('task').map((task) =>
-        task.issueOrigin ? { ...task, issueBody: undefined } : task,
+        hasImportedIssue(task) ? { ...task, issueBody: undefined } : task,
       ),
       runs: this.list('run'),
       messages: options
         ? []
         : this.list('message').map((message) =>
-            message.origin ? { ...message, content: '' } : message,
+            message.origin || message.maintenanceOrigin ? { ...message, content: '' } : message,
           ),
       events: this.events(),
       settings: this.settings(),
@@ -820,11 +832,15 @@ export class Store {
     const previous = this.get('message', key);
     if (!previous) throw new Fault('消息不存在', 404);
     if (
-      previous.origin &&
-      ['origin', 'content', 'intent', 'role', 'projectId', 'id'].some((field) => field in patch)
+      (previous.origin || previous.maintenanceOrigin) &&
+      ['origin', 'maintenanceOrigin', 'content', 'intent', 'role', 'projectId', 'id'].some(
+        (field) => field in patch,
+      )
     )
       throw new Fault('外部来源及原始正文不可修改', 409);
     if (!previous.origin && patch.origin) throw new Fault('不能伪造外部来源', 403);
+    if (!previous.maintenanceOrigin && patch.maintenanceOrigin)
+      throw new Fault('不能伪造维护来源', 403);
     const next: Message = {
       ...previous,
       ...patch,
@@ -869,7 +885,7 @@ export class Store {
     }
     if (run.taskId) {
       const task = this.get('task', run.taskId);
-      if (task && !task.issueOrigin)
+      if (task && !task.issueOrigin && !task.maintenanceOrigin)
         this.put('task', task.id, {
           ...task,
           sourceMessageId: message.id,
@@ -1047,12 +1063,57 @@ export class Store {
       .all(inputId) as { body: string }[];
     return rows.map((row) => JSON.parse(row.body));
   }
+  revalidateMaintenanceAuthority(
+    auth: MaintenanceAuthorization,
+    phase: storeMaintenance.MaintenanceAuthorityPhase,
+    options?: {
+      taskId?: string;
+      sourceMessageId?: string;
+      validateKindFreshness?: storeMaintenance.MaintenanceFreshnessValidator;
+    },
+  ) {
+    return storeMaintenance.revalidateMaintenanceAuthority(this.ctx, auth, phase, options);
+  }
+  assertMaintenanceAuthority(
+    auth: MaintenanceAuthorization,
+    phase: storeMaintenance.MaintenanceAuthorityPhase,
+    options?: {
+      taskId?: string;
+      sourceMessageId?: string;
+      validateKindFreshness?: storeMaintenance.MaintenanceFreshnessValidator;
+    },
+  ) {
+    return storeMaintenance.assertMaintenanceAuthority(this.ctx, auth, phase, options);
+  }
   sourceAuthority(messageId: string, projectId: string, repoId?: string) {
     const message = this.get('message', messageId);
     if (!message || message.projectId !== projectId) throw new Fault('来源消息不属于当前项目', 403);
+    if (message.origin && message.maintenanceOrigin)
+      throw new Fault('外部来源授权证据不完整或绑定不一致', 403);
+    if (message.maintenanceOrigin) {
+      const auth = message.maintenanceOrigin;
+      const bound = storeMaintenance.validateMaintenanceSourceBinding(
+        this.ctx,
+        auth,
+        projectId,
+        repoId,
+      );
+      if (
+        message.role !== 'system' ||
+        message.intent !== 'implement' ||
+        message.content !== bound.candidate.body ||
+        bound.observation.messageId !== message.id
+      )
+        throw new Fault('维护规则授权证据不完整或绑定不一致', 403);
+      return {
+        message,
+        external: undefined,
+        maintenance: { auth, ...bound },
+      };
+    }
     if (!message.origin) {
       if (message.role !== 'user') throw new Fault('只有明确实施的用户需求可以派生任务', 403);
-      return { message, external: undefined };
+      return { message, external: undefined, maintenance: undefined };
     }
     const origin = message.origin;
     const input = this.get('sourceInput', origin.inputId);
@@ -1090,12 +1151,12 @@ export class Store {
       assessment.disposition.messageId !== message.id
     )
       throw new Fault('外部来源授权证据不完整或绑定不一致', 403);
-    return { message, external: { input, assessment } };
+    return { message, external: { input, assessment }, maintenance: undefined };
   }
   sourceTask(messageId: string, projectId: string, taskId: string) {
     const task = this.task(taskId);
-    const { external } = this.sourceAuthority(messageId, projectId, task.repoId);
-    if (external && task.sourceMessageId !== messageId)
+    const { external, maintenance } = this.sourceAuthority(messageId, projectId, task.repoId);
+    if ((external || maintenance) && task.sourceMessageId !== messageId)
       throw new Fault('外部来源不能操作其他请求的任务', 403);
     return task;
   }
@@ -1144,10 +1205,17 @@ export class Store {
     const source = authority.message;
     if (!['implement', 'feedback'].includes(source.intent ?? ''))
       throw new Fault('只有明确实施的用户需求可以派生任务');
-    if (authority.external?.assessment.disposition.status === 'no_action')
+    if (
+      authority.external?.assessment.disposition.status === 'no_action' ||
+      authority.maintenance?.observation.execution === 'no_action'
+    )
       throw new Fault('已记录无需行动，不能再派生任务', 409);
-    if (authority.external && this.project(input.projectId).admissionPaused)
+    if ((authority.external || authority.maintenance) && this.project(input.projectId).admissionPaused)
       throw new Fault('团队已暂停接收工作', 409);
+    if (authority.maintenance)
+      this.assertMaintenanceAuthority(authority.maintenance.auth, 'create', {
+        sourceMessageId: source.id,
+      });
     const sourceClarification = this.list('clarification').find(
       (clarification) =>
         clarification.sourceMessageId === input.sourceMessageId &&
@@ -1179,10 +1247,12 @@ export class Store {
     const instructions = prioritySource?.runId
       ? this.runTeamInstructions(this.get('run', prioritySource.runId)!)
       : this.currentTeamInstructions(input.projectId);
-    if (registration && !authority.external) {
+    const importedIssue =
+      !!authority.external || authority.maintenance?.auth.kind === 'issue';
+    if (registration && !importedIssue) {
       const text =
         registration.basis === 'source'
-          ? source.role === 'user' && !source.origin
+          ? source.role === 'user' && !source.origin && !source.maintenanceOrigin
             ? source.content
             : ''
           : registration.section
@@ -1191,7 +1261,7 @@ export class Store {
       if (!text.includes(registration.quote))
         throw new Fault('Issue 登记决定必须引用当前请求或已采用团队说明的原文', 409);
     }
-    if (authority.external) {
+    if (authority.external || authority.maintenance) {
       const prior = this.list('task').find((task) => task.sourceMessageId === source.id);
       if (prior) {
         const clarification = this.createClarification({
@@ -1200,25 +1270,34 @@ export class Store {
           sourceIntent: source.intent,
           taskId: prior.id,
           questions: [
-            { question: '此 Issue 请求需要多个独立交付，请先决定单项交付范围；现有任务已暂停。' },
+            { question: '此外部维护或请求需要多个独立交付，请先决定单项交付范围；现有任务已暂停。' },
           ],
         });
         this.updateTaskControl(
           prior.id,
           { control: 'paused', pausedByUser: false, blocked: '多个独立交付需要先确认范围' },
           'pause',
-          { source: 'host', reason: 'intake_scope' },
+          { source: 'host', reason: authority.maintenance ? 'maintenance_scope' : 'intake_scope' },
         );
-        this.put('inputAssessment', authority.external.assessment.id, {
-          ...authority.external.assessment,
-          updatedAt: now(),
-          disposition: {
-            status: 'awaiting_decision',
-            messageId: source.id,
+        if (authority.external)
+          this.put('inputAssessment', authority.external.assessment.id, {
+            ...authority.external.assessment,
+            updatedAt: now(),
+            disposition: {
+              status: 'awaiting_decision',
+              messageId: source.id,
+              clarificationId: clarification.id,
+              reason: '多个独立交付需要先确认范围',
+            },
+          });
+        if (authority.maintenance)
+          this.put('maintenanceObservation', authority.maintenance.observation.id, {
+            ...authority.maintenance.observation,
+            updatedAt: now(),
+            execution: 'awaiting_decision',
             clarificationId: clarification.id,
-            reason: '多个独立交付需要先确认范围',
-          },
-        });
+            executionReason: '多个独立交付需要先确认范围',
+          });
         throw new Fault('一个外部请求只允许一个独立交付，已暂停并请求范围决定', 409);
       }
     }
@@ -1227,10 +1306,12 @@ export class Store {
     }
     const profile: ProfileName = input.complexity === 'complex' ? 'complex' : input.kind;
     const { registrationDecision: _decision, ...taskData } = input;
+    const maintenanceIssue =
+      authority.maintenance?.auth.kind === 'issue' ? authority.maintenance.auth.issue : undefined;
     const task: Task = {
       ...taskData,
       issueRegistration: {
-        ...(authority.external
+        ...(importedIssue
           ? { mode: 'issue' as const, basis: 'imported' as const }
           : (registration ?? { mode: 'issue' as const, basis: 'default' as const })),
         sourceMessageId: source.id,
@@ -1251,6 +1332,21 @@ export class Store {
             issueDatabaseId: this.get('inputIdentity', authority.external.input.id)?.databaseId,
             issueBody: authority.external.input.body,
             issueState: 'open' as const,
+          }
+        : {}),
+      ...(authority.maintenance
+        ? {
+            maintenanceOrigin: structuredClone(authority.maintenance.auth),
+            ...(maintenanceIssue
+              ? {
+                  issue: maintenanceIssue.number,
+                  issueUrl: maintenanceIssue.url,
+                  issueNodeId: maintenanceIssue.nodeId,
+                  issueDatabaseId: maintenanceIssue.databaseId,
+                  issueBody: authority.maintenance.candidate.body,
+                  issueState: 'open' as const,
+                }
+              : {}),
           }
         : {}),
       priority,
@@ -1288,6 +1384,10 @@ export class Store {
       updatedAt: now(),
     };
     this.transaction(() => {
+      if (authority.maintenance)
+        this.assertMaintenanceAuthority(authority.maintenance.auth, 'create', {
+          sourceMessageId: source.id,
+        });
       this.put('task', task.id, task);
       if (authority.external)
         this.put('inputAssessment', authority.external.assessment.id, {
@@ -1295,6 +1395,16 @@ export class Store {
           updatedAt: now(),
           disposition: { status: 'accepted', messageId: source.id, taskId: task.id },
         });
+      if (authority.maintenance) {
+        const obs = this.get('maintenanceObservation', authority.maintenance.observation.id)!;
+        this.put('maintenanceObservation', obs.id, {
+          ...obs,
+          execution: 'accepted',
+          executionReason: undefined,
+          taskIds: [...new Set([...obs.taskIds, task.id])],
+          updatedAt: now(),
+        });
+      }
     });
     this.event('task', `任务已准备：${task.title}`, { projectId: task.projectId, taskId: task.id });
     return task;
@@ -1311,7 +1421,8 @@ export class Store {
       if (
         source.actor === 'pm' &&
         source.sourceMessageId &&
-        this.get('message', source.sourceMessageId)?.origin
+        (this.get('message', source.sourceMessageId)?.origin ||
+          this.get('message', source.sourceMessageId)?.maintenanceOrigin)
       )
         this.sourceTask(source.sourceMessageId, projectId, task.id);
       const previous = task.priorityHistory?.find((entry) => entry.requestId === input.requestId);
@@ -1803,7 +1914,7 @@ export class Store {
         },
         deliveryRevision: { head: evidence.primary.head, commit: evidence.primary.mergeCommit },
         externalCompletionPendingReason: undefined,
-        completionDeliveryPending: !!task.issueOrigin,
+        completionDeliveryPending: !!(task.issueOrigin || task.maintenanceOrigin),
         completionSyncedAt: at,
       });
       for (const incident of this.list('incident'))

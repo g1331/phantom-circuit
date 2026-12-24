@@ -270,6 +270,18 @@ export async function develop(host: EngineHost, run: Run) {
       descriptor: diagnosticDescriptor('dev_failed', String(e)),
     });
     if (paused || externalDevelopmentHeld(host.store.task(run.taskId!))) return;
+    const maintenanceHold =
+      e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
+    if (maintenanceHold) {
+      const current = host.store.task(run.taskId!);
+      if (!current.pausedByUser)
+        host.block(run.taskId!, e.message, {
+          source: 'host',
+          reason: 'maintenance_authority_invalid',
+          runId: run.id,
+        });
+      return;
+    }
     host.block(run.taskId!, String(e), {
       source: 'host',
       reason: 'task_blocked',
