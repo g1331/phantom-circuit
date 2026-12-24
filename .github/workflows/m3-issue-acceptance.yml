@@ -1,0 +1,20 @@
+name: M3 isolated Issue acceptance
+on:
+  pull_request:
+    branches: [acceptance/m3-issue-auto]
+  push:
+    branches: ['phantom/**']
+permissions:
+  contents: read
+jobs:
+  validate:
+    name: m3-issue-real-acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scoped M3 Issue acceptance doc
+        run: |
+          test -s docs/m3-issue-acceptance.md
+          grep -q '^# ' docs/m3-issue-acceptance.md
+          lines=$(wc -l < docs/m3-issue-acceptance.md)
+          test "$lines" -le 20
