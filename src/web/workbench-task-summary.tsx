@@ -135,9 +135,10 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                   <a href={routeHref({ page: 'sources', projectId: task.projectId })}>
                     {maintenance.ruleName} · v{maintenance.policyVersion}
                   </a>
-                  <span> · </span>
+                  {' · '}
                   <code>{maintenance.authorizationVersionId}</code>
-                  <span> · {maintenance.scope}</span>
+                  {' · '}
+                  {maintenance.scope}
                 </dd>
               </div>
             )}

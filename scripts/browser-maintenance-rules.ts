@@ -294,18 +294,18 @@ export async function checkMaintenanceRules(
         projectId: autoProject.id,
         kind: 'ci',
         nativeId: '602',
-        candidateKey: `${autoRepo.id}:ci:20:main:def5678901234`,
+        candidateKey: `${autoRepo.id}:ci:20:main:abc1234567890`,
         revision: 'auto-ci-noissue-fixed',
         title: 'Lint',
-        body: 'Workflow: Lint (#20)\nBranch: main\nCommit: def5678901234\nRun: #602 (attempt 1) — failure\nFailed jobs:\n- eslint (failure)',
+        body: 'Workflow: Lint (#20)\nBranch: main\nCommit: abc1234567890\nRun: #602 (attempt 1) — failure\nFailed jobs:\n- eslint (failure)',
         url: `https://github.com/${autoRepo.github}/actions/runs/602`,
         sourceAt: observedAt,
         observedAt,
         selectorValues: ['Lint'],
         ageMinutes: 30,
         branch: 'main',
-        head: 'def5678901234',
-        defaultBranchHeadSha: 'def5678901234',
+        head: 'abc1234567890',
+        defaultBranchHeadSha: 'abc1234567890',
         workflowId: 20,
         runAttempt: 1,
         conclusion: 'failure',
@@ -322,7 +322,7 @@ export async function checkMaintenanceRules(
         actor: { id: 7, login: 'human', kind: 'user' },
         evidence: {
           defaultBranch: 'main',
-          defaultBranchHeadSha: 'def5678901234',
+          defaultBranchHeadSha: 'abc1234567890',
           run: { id: 602, workflow_id: 20, head_branch: 'main', conclusion: 'failure' },
           failedJobs: [{ id: 6021, name: 'eslint', conclusion: 'failure' }],
         },
@@ -526,7 +526,7 @@ export async function checkMaintenanceRules(
       await ciNoIssueObsRow.getByRole('heading', { name: '交付结果回复', exact: true }).waitFor();
       const ciNoIssueZhText = await ciNoIssueObsRow.innerText();
       assert.match(ciNoIssueZhText, /Lint CI auto · v1/);
-      assert.match(ciNoIssueZhText, /def5678/);
+      assert.match(ciNoIssueZhText, /abc1234/);
       assert.match(ciNoIssueZhText, /无 Issue 模式（PR 交付）/);
       assert.match(ciNoIssueZhText, /交付 PR #92/);
       assert.match(ciNoIssueZhText, /回复已送达/);
@@ -600,7 +600,7 @@ export async function checkMaintenanceRules(
 
       // Switch back to zh-CN and verify linked Issue Task view as well.
       await choosePreference(page, 'language', 'zh-CN');
-      await page.goto(`${origin}/?maintenance-auto-issue-task=${width}#/p/${autoProject.id}/tasks/${issueTask.id}`);
+      await page.goto(`${origin}/?maintenance-auto-issue-task=${width}#/p/${autoProject.id}/work/${issueTask.id}`);
       await page.getByRole('heading', { name: 'Auto fix installation docs', exact: true }).waitFor();
       await page.getByText('正在加载面板…').waitFor({ state: 'hidden' });
       const taskPageText = await page.locator('main').innerText();
