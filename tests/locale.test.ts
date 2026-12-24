@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createLocale, resolveLocale } from '../src/web/locale/core.ts';
+import { formatExecutionRationale } from '../src/web/execution-selection.ts';
 import { en } from '../src/web/locale/en.ts';
 import { zhCN } from '../src/web/locale/zh-CN.ts';
 
@@ -120,4 +121,69 @@ test('English fallback also uses English plural rules', () => {
   } finally {
     Reflect.set(zhCN, 'repos.count', original);
   }
+});
+
+test('execution selection rationales localize cleanly in English and Chinese with legacy fallback', () => {
+  const english = createLocale('en');
+  const chinese = createLocale('zh-CN');
+  const samples = [
+    {
+      profileName: 'Primary Codex',
+      responsibility: 'owner' as const,
+      requestedCapability: 'backend' as const,
+      matchedCapability: 'backend' as const,
+      scope: 'global' as const,
+      rationale: '按工作负责目标匹配能力「后端实现」并选中「Primary Codex」',
+      code: 'capability_match',
+    },
+    {
+      profileName: 'Fullstack Backup',
+      responsibility: 'owner' as const,
+      requestedCapability: 'frontend' as const,
+      matchedCapability: 'fullstack' as const,
+      scope: 'project' as const,
+      rationale: 'legacy zh',
+      code: 'capability_fallback',
+    },
+    {
+      profileName: 'Research Scout',
+      responsibility: 'collaborator' as const,
+      requestedCapability: 'research' as const,
+      matchedCapability: 'research' as const,
+      scope: 'project' as const,
+      rationale: 'legacy zh',
+      code: 'preferred_profile',
+    },
+    {
+      profileName: 'Independent Reviewer',
+      responsibility: 'review' as const,
+      requestedCapability: 'review' as const,
+      matchedCapability: 'review' as const,
+      scope: 'global' as const,
+      rationale: 'legacy zh',
+      code: 'secondary_review_diverse',
+      excludedModels: ['gpt-5.6-luna', 'gpt-6-astra'],
+    },
+  ];
+  for (const selection of samples) {
+    const enText = formatExecutionRationale(selection, english.t);
+    const zhText = formatExecutionRationale(selection, chinese.t);
+    assert.equal(/\p{Script=Han}/u.test(enText), false, `English rationale leaked Han: ${enText}`);
+    assert.ok(enText.includes(selection.profileName));
+    assert.ok(zhText.includes(selection.profileName));
+  }
+  assert.equal(
+    formatExecutionRationale(
+      {
+        profileName: 'Legacy',
+        responsibility: 'owner',
+        requestedCapability: 'backend',
+        scope: 'owner',
+        rationale: 'Legacy stored rationale',
+        code: 'unknown_legacy_code',
+      },
+      english.t,
+    ),
+    'Legacy stored rationale',
+  );
 });

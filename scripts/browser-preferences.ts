@@ -17,12 +17,11 @@ export async function choosePreference(
   if (drawer) await closeDrawer(page);
 }
 
-/** Settings pages are tabs; on the models page, `agent` picks whose role models are shown. */
+/** Settings pages are tabs: execution profiles (`models`), team/runs (`team`), and providers. */
 export async function settingsPage(
   scope: Locator,
   section: 'team' | 'models' | 'providers',
-  agent?: 'omp' | 'codex',
+  _agent?: 'omp' | 'codex',
 ) {
   await scope.locator(`#settings-tab-${section}`).click();
-  if (agent) await scope.locator(`[data-agent-view="${agent}"]`).click();
 }

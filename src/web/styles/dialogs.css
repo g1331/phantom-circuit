@@ -149,6 +149,212 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Manageable execution profiles */
+.exec-profiles-manager {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+  min-width: 0;
+}
+.exec-profiles-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 12px;
+}
+.exec-profiles-header > div {
+  min-width: 0;
+  flex: 1;
+}
+.exec-profiles-header .primary-button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.exec-scope-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.exec-profile-form {
+  margin: 8px 0 16px;
+  min-width: 0;
+}
+.exec-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.exec-form-grid label,
+.exec-form-grid input,
+.exec-form-grid select {
+  min-width: 0;
+  width: 100%;
+}
+.exec-omp-model-field {
+  grid-column: span 2;
+}
+.capability-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.capability-picker-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.capability-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.capability-chip {
+  position: relative;
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 6px !important;
+  min-height: 36px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--text) !important;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.capability-chip input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+.capability-chip.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text) !important;
+  font-weight: 550;
+}
+.capability-chip:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.exec-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}
+.exec-form-submit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.exec-profile-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.exec-profile-card {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-soft);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.exec-profile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.exec-profile-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.exec-profile-title strong {
+  font-size: 14px;
+  color: var(--text);
+}
+.exec-backend-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--raised);
+  color: var(--muted);
+}
+.exec-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.exec-profile-actions .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+}
+.danger-text {
+  color: var(--danger) !important;
+}
+.exec-profile-meta {
+  margin: 6px 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.exec-profile-meta code {
+  font-size: 12px;
+  color: var(--text);
+}
+.exec-profile-capabilities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.capability-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.exec-profiles-empty {
+  padding: 16px 0;
+}
+.fact-rationale {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.contribution-rationale {
+  font-size: 12px;
+  margin-top: 2px;
+}
 .modal header {
   align-items: flex-start;
 }
@@ -559,6 +765,28 @@
   }
   .role-picker {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .exec-omp-model-field {
+    grid-column: span 1;
+  }
+  .exec-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .exec-profiles-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .exec-profile-head {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+  }
+  .exec-form-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .exec-form-submit {
+    justify-content: flex-end;
   }
 }
 .provider-detail > .settings-hint {

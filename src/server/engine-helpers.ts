@@ -360,7 +360,12 @@ export interface EngineHost {
   pmTrigger(run: Run, source: string, message?: Message, summary?: string): void;
   pmContext(projectId: string): string;
   technical(task: Task, question: string, trigger?: string, urgent?: boolean): Promise<string>;
-  block(taskId: string, reason: string, context?: TaskControlContext): void;
+  block(
+    taskId: string,
+    reason: string,
+    context?: TaskControlContext,
+    descriptor?: MessageDescriptor,
+  ): void;
   rework(task: Task, reason: string, spend?: boolean, phase?: 'implement' | 'finalize'): void;
   incidentForRun(run: Run, error: unknown, phase: string, incidentId?: string): Promise<unknown>;
   incidentForTask(task: Task, error: unknown, phase: string): Promise<unknown>;

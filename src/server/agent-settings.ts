@@ -2,14 +2,21 @@ import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import {
+  buildExecutionProfilesFromLegacy,
+  isOmpSeedExecutionProfiles,
+  isUnconfiguredProfile,
+  UNCONFIGURED_MODEL,
+  type LegacyRoleEntry,
+} from '../shared/execution-profiles.ts';
 import type { Profile, ProfileName, Settings } from '../shared/types.ts';
-import { defaults, Store } from './store.ts';
+import { Store } from './store.ts';
 
 const profileNames: ProfileName[] = ['backend', 'frontend', 'fullstack', 'complex', 'pm', 'review'];
 const configRequired: Profile = {
-  providerId: 'config-required',
-  model: 'config-required',
-  effort: 'config-required',
+  providerId: UNCONFIGURED_MODEL,
+  model: UNCONFIGURED_MODEL,
+  effort: UNCONFIGURED_MODEL,
 };
 
 export interface OmpModelRole {
@@ -87,10 +94,6 @@ export async function readOmpModelRoles(configPath = defaultConfigPath()) {
   return result;
 }
 
-function sameProfiles(a: Settings['ompProfiles'], b: Settings['ompProfiles']) {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 function profilesFromRoles(
   settings: Settings,
   roles: Record<string, OmpModelRole>,
@@ -118,8 +121,8 @@ function profilesFromRoles(
 }
 
 /**
- * Bootstrap OMP defaults once for a Store, and only while it still contains the software seed.
- * A user-edited settings snapshot is never overwritten on a later host restart.
+ * Bootstrap OMP defaults once for a Store, and only while it still contains the untouched OMP seed.
+ * A migrated or user-edited execution profile list is never overwritten on a later host restart.
  */
 export async function bootstrapAgentSettings(
   store: Store,
@@ -129,7 +132,7 @@ export async function bootstrapAgentSettings(
   if (bootstrappedStores.has(store)) return { updated: false, source, missing: [] };
   bootstrappedStores.add(store);
   const settings = store.settings();
-  if (!sameProfiles(settings.ompProfiles, defaults.ompProfiles))
+  if (!isOmpSeedExecutionProfiles(settings.executionProfiles))
     return { updated: false, source, missing: [] };
   let roles: Record<string, OmpModelRole>;
   try {
@@ -137,19 +140,26 @@ export async function bootstrapAgentSettings(
   } catch {
     roles = {};
   }
-  const { profiles, secondary, missing } = profilesFromRoles(settings, roles);
-  store.saveSettings({
-    ...settings,
-    ompProfiles: profiles,
-    ...(secondary
-      ? {
-          secondaryReviewProfiles: {
-            ...(settings.secondaryReviewProfiles ?? {}),
-            omp: secondary,
-          },
-        }
-      : {}),
-  });
+  // Re-check after async I/O so concurrent settings saves or test fixtures are never overwritten.
+  let current: Settings;
+  try {
+    current = store.settings();
+  } catch {
+    return { updated: false, source, missing: [] };
+  }
+  if (!isOmpSeedExecutionProfiles(current.executionProfiles))
+    return { updated: false, source, missing: [] };
+  const { profiles, secondary, missing } = profilesFromRoles(current, roles);
+  const entries: LegacyRoleEntry[] = profileNames
+    .map((role) => ({ role, agentKind: 'omp' as const, profile: profiles[role] }))
+    .filter((entry) => !isUnconfiguredProfile(entry.profile));
+  const realSecondary = secondary && !isUnconfiguredProfile(secondary)
+    ? { agentKind: 'omp' as const, profile: secondary }
+    : undefined;
+  const executionProfiles = entries.length
+    ? buildExecutionProfilesFromLegacy(entries, realSecondary, 'omp')
+    : current.executionProfiles;
+  store.saveExecutionProfiles(executionProfiles ?? []);
   return { updated: true, source, missing };
 }
 

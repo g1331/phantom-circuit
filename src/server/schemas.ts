@@ -1,3 +1,4 @@
+import { executionCapabilities } from '../shared/execution-profiles.ts';
 import { priorityLevels } from '../shared/priority.ts';
 import { z } from 'zod';
 export const priorityUpdateInput = z
@@ -133,11 +134,29 @@ export const profileSetSchema = z
     review: profileSchema,
   })
   .strict();
+export const executionCapabilitySchema = z.enum(executionCapabilities);
+export const executionProfileSchema = z
+  .object({
+    id: z.string().trim().min(1).max(100),
+    name: z.string().trim().min(1).max(100),
+    agentKind: z.enum(['omp', 'codex']),
+    providerId: z.string().trim().min(1).max(100),
+    model: z.string().trim().min(1).max(256),
+    effort: z.string().trim().min(1).max(100),
+    customModel: z.boolean().optional(),
+    capabilities: z.array(executionCapabilitySchema).min(1).max(executionCapabilities.length),
+    price: profileSchema.shape.price,
+  })
+  .strict();
+export const executionProfileInputSchema = executionProfileSchema
+  .extend({ id: z.string().trim().min(1).max(100).optional() })
+  .strict();
 export const settingsSchema = z
   .object({
     globalDevLimit: limit,
     reviewLimit: limit,
-    profiles: profileSetSchema,
+    executionProfiles: z.array(executionProfileSchema).max(64).optional(),
+    profiles: profileSetSchema.optional(),
     defaultAgent: z.enum(['omp', 'codex']).optional(),
     ompProfiles: profileSetSchema.optional(),
     ompProfileInitialization: z

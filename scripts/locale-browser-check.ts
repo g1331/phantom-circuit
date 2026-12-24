@@ -23,16 +23,15 @@ export async function checkLocale(page: Page, artifacts: string) {
   await page.getByRole('button', { name: 'Runtime settings', exact: true }).click();
   // Pages are tabs: collect what each one shows.
   let text = '';
-  const pages: { section: 'team' | 'models' | 'providers'; agent?: 'omp' | 'codex' }[] = [
+  const pages: { section: 'team' | 'models' | 'providers' }[] = [
+    { section: 'models' },
     { section: 'team' },
-    { section: 'models', agent: 'omp' },
-    { section: 'models', agent: 'codex' },
     { section: 'providers' },
   ];
-  for (const { section, agent } of pages) {
-    await settingsPage(dialog, section, agent);
-    if (agent === 'codex')
-      await dialog.getByLabel('Intake coordination model', { exact: true }).waitFor();
+  for (const { section } of pages) {
+    await settingsPage(dialog, section);
+    if (section === 'models')
+      await dialog.getByRole('button', { name: 'Add execution profile', exact: true }).waitFor();
     if (section === 'providers')
       await dialog.getByRole('region', { name: 'Provider management' }).waitFor();
     text += `${await dialog.innerText()}\n`;
@@ -61,8 +60,8 @@ export async function checkLocale(page: Page, artifacts: string) {
   await page.setViewportSize({ width: 390, height: 500 });
   await choosePreference(page, 'language', 'zh-CN');
   await clickInSidebar(page, '运行设置');
-  await settingsPage(dialog, 'models', 'codex');
-  await dialog.getByLabel('接入协调模型', { exact: true }).waitFor();
+  await settingsPage(dialog, 'models');
+  await dialog.getByRole('button', { name: '新增执行配置', exact: true }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.screenshot({ path: resolve(artifacts, 'locale-settings-zh-mobile-short.png') });
   await page.keyboard.press('Escape');

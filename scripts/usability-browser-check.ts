@@ -1085,7 +1085,7 @@ export async function checkUsability(sharedBrowser?: Browser) {
         await projectPage.getByRole('button', { name: 'Connect repository', exact: true }).click();
         await captureModal('connect-repository', width, theme);
         await projectPage
-          .getByRole('button', { name: 'Project model settings', exact: true })
+          .getByRole('button', { name: 'Project execution profiles', exact: true })
           .click();
         await captureModal('project-settings', width, theme);
         await clickInSidebar(page, 'Runtime settings');

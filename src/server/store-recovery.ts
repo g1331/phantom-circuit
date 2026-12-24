@@ -1,3 +1,4 @@
+import { revisionExcludedModels } from '../shared/execution-profiles.ts';
 import { externalDevelopmentHeld } from '../shared/task-history.ts';
 import type { ProfileName, RecoveryItem, RecoveryPolicy, Run, Task } from '../shared/types.ts';
 import { Fault, id, now, type StoreContext } from './store-core.ts';
@@ -73,9 +74,19 @@ export function ensureRecoverySuccessor(
     const taskId = options.task?.id ?? options.taskId ?? item.taskId;
     const task = taskId ? ctx.task(taskId) : undefined;
     if (task && options.role !== 'pm') ctx.assertTaskExecutable(task.id);
+    const excludeModels =
+      task && options.role === 'review' && (options.secondaryReview || options.reviewAxis === 'secondary')
+        ? revisionExcludedModels(
+            ctx.list('run'),
+            task,
+            item.revision?.head ?? task.head,
+            item.revision?.base ?? task.base,
+          )
+        : undefined;
     const run = ctx.run(options.role, item.projectId, options.profile, task, {
       recoveryItemId: item.id,
       ...(options.secondaryReview ? { secondaryReview: true } : {}),
+      ...(excludeModels?.length ? { excludeModels } : {}),
       ...(options.reviewAxis ? { reviewAxis: options.reviewAxis } : {}),
       ...(options.sourceMessageId ? { sourceMessageId: options.sourceMessageId } : {}),
       ...(options.incidentId ? { suppressSource: true } : {}),

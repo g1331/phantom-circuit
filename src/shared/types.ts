@@ -1,6 +1,25 @@
 import type { ExternalMessageOrigin } from './intake.ts';
 import type { MaintenanceAuthorization } from './maintenance.ts';
 import type { PriorityChange } from './priority.ts';
+import type {
+  ExecutionCapability,
+  ExecutionProfile,
+  ExecutionProfileInput,
+  ExecutionProfileScope,
+  ExecutionResponsibility,
+  ExecutionSelection,
+  ProjectExecutionProfileMode,
+} from './execution-profiles.ts';
+
+export type {
+  ExecutionCapability,
+  ExecutionProfile,
+  ExecutionProfileInput,
+  ExecutionProfileScope,
+  ExecutionResponsibility,
+  ExecutionSelection,
+  ProjectExecutionProfileMode,
+};
 
 export type Stage =
   'clarifying' | 'ready' | 'developing' | 'reviewing' | 'merging' | 'done' | 'cancelled';
@@ -55,6 +74,8 @@ export type ModelDiscovery =
 export interface Settings {
   globalDevLimit: number;
   reviewLimit: number;
+  /** Canonical manageable execution profiles; legacy role maps remain for migration only. */
+  executionProfiles?: ExecutionProfile[];
   profiles: Record<ProfileName, Profile>;
   /** Backend used by new Projects unless a Project explicitly overrides it. */
   defaultAgent?: AgentKind;
@@ -68,6 +89,9 @@ export interface Settings {
 export interface Project {
   admissionPaused?: boolean;
   autoAdoptInstructions?: boolean;
+  /** Canonical project execution-profile scope: inherit global profiles or override with own list. */
+  executionProfileMode?: ProjectExecutionProfileMode;
+  executionProfiles?: ExecutionProfile[];
   profiles: Settings['profiles'];
   ompProfiles?: Settings['ompProfiles'];
   agentSelection?: AgentSelection;
@@ -234,6 +258,10 @@ export interface Task {
   devThreadId?: string;
   /** Real work Run, independent of the scheduler's configurable resume binding. */
   ownerRunId?: string;
+  /** Monotonic fencing epoch incremented on explicit reassign so superseded owners cannot act. */
+  ownerEpoch?: number;
+  /** Immutable execution-profile selection snapshot bound to this Task's current owner. */
+  ownerProfile?: ExecutionSelection;
   devThreadProviderId?: string;
   devThreadAgentKind?: AgentKind;
   devThreadProfileVersion?: number;
@@ -324,6 +352,8 @@ export interface ReviewResult {
   modelIdentity?: ModelIdentity;
   agentKind?: AgentKind;
   agentVersion?: string;
+  /** Immutable execution-profile selection recorded for this review pass. */
+  executionProfile?: ExecutionSelection;
   /** Tests are attached by the host, never supplied as model authority. */
   tests?: Evidence[];
 }
@@ -394,6 +424,10 @@ export interface Run {
   status: RunStatus;
   profile: ProfileName;
   profileConfig?: Profile;
+  /** Immutable execution-profile selection & rationale recorded when this Run started. */
+  executionProfile?: ExecutionSelection;
+  /** Owner fencing epoch active when this owner Run was created. */
+  ownerEpoch?: number;
   agentKind: AgentKind;
   agentVersion?: string;
   provider?: Pick<Provider, 'id' | 'name' | 'kind' | 'baseUrl'>;
@@ -754,6 +788,7 @@ export type SchedulingReasonCode =
   | 'workSwitch'
   | 'activeRun'
   | 'dependency'
+  | 'missingProfile'
   | 'globalCapacity'
   | 'projectCapacity'
   | 'repositoryCapacity';

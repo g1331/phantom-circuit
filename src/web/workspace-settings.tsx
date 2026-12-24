@@ -70,41 +70,21 @@ export function WorkspaceSettings({
             <DeferredSettings
               key={`${project.id}:${scope}`}
               showProviders={!projectOnly}
-              initial={
-                projectOnly
-                  ? {
-                      ...state.settings,
-                      profiles: project.profiles,
-                      ompProfiles: project.ompProfiles ?? state.settings.ompProfiles,
-                      secondaryReviewProfile: project.secondaryReviewProfile,
-                      secondaryReviewProfiles: project.secondaryReviewProfiles ?? {},
-                    }
-                  : state.settings
-              }
+              initial={state.settings}
               providers={state.providers}
               project={projectOnly ? project : undefined}
               globalSettings={state.settings}
               projectOnly={projectOnly}
               busy={busy}
-              submit={async (settings, runtime) => {
+              reload={reload}
+              submit={async (limits, runtime) => {
                 const result = await api<{ warnings?: string[] }>(
                   projectOnly ? `/projects/${project.id}/runtime` : '/settings',
                   projectOnly
-                    ? {
-                        ...runtime,
-                        ...(JSON.stringify(settings.profiles) !== JSON.stringify(project.profiles)
-                          ? { profiles: settings.profiles }
-                          : {}),
-                        ...(JSON.stringify(settings.ompProfiles) !==
-                        JSON.stringify(project.ompProfiles)
-                          ? { ompProfiles: settings.ompProfiles }
-                          : {}),
-                        secondaryReviewProfile: settings.secondaryReviewProfile ?? null,
-                        secondaryReviewProfiles: settings.secondaryReviewProfiles ?? {},
-                      }
+                    ? { recoveryPolicy: runtime.recoveryPolicy }
                     : {
-                        ...settings,
-                        secondaryReviewProfile: settings.secondaryReviewProfile ?? null,
+                        globalDevLimit: limits.globalDevLimit,
+                        reviewLimit: limits.reviewLimit,
                       },
                   'PATCH',
                 );
