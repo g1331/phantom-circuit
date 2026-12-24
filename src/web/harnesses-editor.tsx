@@ -317,11 +317,18 @@ export function HarnessesEditor({
                   value={draft.driver}
                   onChange={(event) => {
                     const nextDriver = event.target.value as HarnessDriver;
+                    const nextArgsText =
+                      nextDriver === 'acp' && !draft.argsText.trim()
+                        ? 'acp'
+                        : draft.driver === 'acp' &&
+                            nextDriver !== 'acp' &&
+                            draft.argsText.trim() === 'acp'
+                          ? ''
+                          : draft.argsText;
                     setDraft({
                       ...draft,
                       driver: nextDriver,
-                      argsText:
-                        nextDriver === 'acp' && !draft.argsText.trim() ? 'acp' : draft.argsText,
+                      argsText: nextArgsText,
                     });
                   }}
                 >

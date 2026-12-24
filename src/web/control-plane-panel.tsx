@@ -118,7 +118,7 @@ export function ControlPlanePanel({
     setError('');
     setActionStatusKey('');
     try {
-      const endpoint = action.endpoint.startsWith('/api')
+      const endpoint = action.endpoint.startsWith('/api/')
         ? action.endpoint.slice('/api'.length)
         : action.endpoint;
       await api(endpoint, {}, action.method);

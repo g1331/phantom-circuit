@@ -1,7 +1,14 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LoaderCircle } from 'lucide-react';
-import type { AgentKind, ModelDiscovery, Profile, Project, Settings } from '../shared/types.ts';
+import type {
+  AgentKind,
+  HarnessInstance,
+  ModelDiscovery,
+  Profile,
+  Project,
+  Settings,
+} from '../shared/types.ts';
 import {
   effectiveExecutionProfiles,
   isOmpSeedExecutionProfiles,
@@ -21,6 +28,7 @@ export function PMModelControl({
   settings,
   agent,
   harnessId,
+  harnesses,
   profile,
   onSave,
 }: {
@@ -28,6 +36,7 @@ export function PMModelControl({
   settings: Settings;
   agent: AgentKind;
   harnessId?: string;
+  harnesses?: HarnessInstance[];
   profile?: Profile;
   onSave: () => Promise<void>;
 }) {
@@ -67,16 +76,30 @@ export function PMModelControl({
   const catalog = useRef<{ key: string; revision: number; at: number }>(undefined);
   useEffect(() => {
     if (!open) return;
+    const effectiveHarnessId = harnessId ?? defaultHarnessIdForDriver(agent);
+    const harnessRecord = effectiveHarnessId
+      ? harnesses?.find((item) => item.id === effectiveHarnessId)
+      : undefined;
+    const hasCustomOverrides = Boolean(
+      harnessRecord &&
+        (harnessRecord.configDir?.trim() ||
+          harnessRecord.binaryPath?.trim() ||
+          harnessRecord.args?.length),
+    );
     const isCustomHarness = Boolean(
-      harnessId &&
+      effectiveHarnessId &&
         (agent === 'claude' ||
           agent === 'acp' ||
-          harnessId !== defaultHarnessIdForDriver(agent)),
+          effectiveHarnessId !== defaultHarnessIdForDriver(agent) ||
+          hasCustomOverrides),
     );
     const useHarnessModels =
       isCustomHarness && (agent !== 'codex' || providerId === 'codex');
+    const overrideSig = harnessRecord
+      ? `${harnessRecord.binaryPath ?? ''}|${(harnessRecord.args ?? []).join(' ')}|${harnessRecord.configDir ?? ''}`
+      : '';
     const key = useHarnessModels
-      ? `harness:${harnessId}:${providerId}`
+      ? `harness:${effectiveHarnessId}:${providerId}:${overrideSig}`
       : agent === 'codex'
         ? `codex:${providerId}`
         : agent;
@@ -92,14 +115,14 @@ export function PMModelControl({
     setLoading(true);
     setError(undefined);
     const load = async () => {
-      if (useHarnessModels && harnessId) {
+      if (useHarnessModels && effectiveHarnessId) {
         const result = await api<{
           models?: Model[];
           available?: boolean;
           ok?: boolean;
           error?: string;
         }>(
-          `/harnesses/${encodeURIComponent(harnessId)}/models`,
+          `/harnesses/${encodeURIComponent(effectiveHarnessId)}/models`,
           agent === 'codex' ? { providerId } : {},
           'POST',
           controller.signal,
@@ -146,7 +169,7 @@ export function PMModelControl({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [open, agent, harnessId, providerId, revision, t]);
+  }, [open, agent, harnessId, harnesses, providerId, revision, t]);
 
   const modelProvider = (model: Model) =>
     agent === 'omp'

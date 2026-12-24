@@ -783,15 +783,29 @@ export async function checkControlPlaneUI(sharedBrowser?: Browser) {
     await harnessesRegion.getByText('Claude Code (Default)', { exact: true }).waitFor();
 
     // Add custom Claude Code instance with configDir for multi-account isolation
+    // Also verify switching driver to ACP auto-fills 'acp' and switching back clears it!
     await harnessesRegion.getByRole('button', { name: '新增 Harness', exact: true }).click();
     const harnessForm = harnessesRegion.locator('.harness-form');
-    await harnessForm.getByLabel('Harness 名称', { exact: true }).fill('Claude Work');
+    await harnessForm.getByLabel('驱动类型', { exact: true }).selectOption('acp');
+    assert.equal(await harnessForm.getByLabel('CLI 参数', { exact: true }).inputValue(), 'acp');
     await harnessForm.getByLabel('驱动类型', { exact: true }).selectOption('claude');
+    assert.equal(await harnessForm.getByLabel('CLI 参数', { exact: true }).inputValue(), '');
+    await harnessForm.getByLabel('Harness 名称', { exact: true }).fill('Claude Work');
     await harnessForm
       .getByLabel('配置目录（多账号隔离）', { exact: true })
       .fill('/profiles/claude-work');
     await harnessForm.getByRole('button', { name: '保存 Harness', exact: true }).click();
     await harnessesRegion.getByRole('status').filter({ hasText: 'Harness 已保存。' }).waitFor();
+
+    // Add and delete an unreferenced custom harness cleanly
+    await harnessesRegion.getByRole('button', { name: '新增 Harness', exact: true }).click();
+    await harnessForm.getByLabel('Harness 名称', { exact: true }).fill('Temp Harness');
+    await harnessForm.getByLabel('驱动类型', { exact: true }).selectOption('claude');
+    await harnessForm.getByRole('button', { name: '保存 Harness', exact: true }).click();
+    await harnessesRegion.getByRole('status').filter({ hasText: 'Harness 已保存。' }).waitFor();
+    await harnessesRegion.getByRole('button', { name: '删除 Harness Temp Harness', exact: true }).click();
+    await harnessesRegion.getByRole('status').filter({ hasText: 'Harness 已删除。' }).waitFor();
+    assert.equal(store.listHarnesses().some((item) => item.name === 'Temp Harness'), false);
 
     // Add custom ACP instance (opencode acp)
     await harnessesRegion.getByRole('button', { name: '新增 Harness', exact: true }).click();

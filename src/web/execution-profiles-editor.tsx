@@ -67,6 +67,13 @@ function isBuiltInDefaultHarness(agentKind: AgentKind, harnessId?: string): bool
   return harnessId === defaultHarnessIdForDriver(agentKind);
 }
 
+function hasCustomHarnessOverrides(instance?: HarnessInstance): boolean {
+  return Boolean(
+    instance &&
+      (instance.configDir?.trim() || instance.binaryPath?.trim() || instance.args?.length),
+  );
+}
+
 export function ExecutionProfilesEditor({
   project,
   settings,
@@ -125,15 +132,25 @@ export function ExecutionProfilesEditor({
     (providerId: string, harnessId: string | undefined, refresh = false) => {
       if (!providerId) return Promise.resolve<ModelDiscovery>({ ok: true, models: [] });
       const provider = providers.find((item) => item.id === providerId);
+      const effectiveHarnessId = harnessId ?? defaultHarnessIdForDriver('codex');
+      const harnessRecord = effectiveHarnessId
+        ? harnesses.find((item) => item.id === effectiveHarnessId)
+        : undefined;
       const useHarness =
-        Boolean(harnessId) &&
+        Boolean(effectiveHarnessId) &&
         provider?.kind !== 'custom' &&
-        !isBuiltInDefaultHarness('codex', harnessId);
-      const cacheKey = useHarness ? `harness:${harnessId}:${providerId}` : `provider:${providerId}`;
+        (!isBuiltInDefaultHarness('codex', effectiveHarnessId) ||
+          hasCustomHarnessOverrides(harnessRecord));
+      const overrideSig = harnessRecord
+        ? `${harnessRecord.binaryPath ?? ''}|${(harnessRecord.args ?? []).join(' ')}|${harnessRecord.configDir ?? ''}`
+        : '';
+      const cacheKey = useHarness
+        ? `harness:${effectiveHarnessId}:${providerId}:${overrideSig}`
+        : `provider:${providerId}`;
       if (refresh || !codexCache.current.has(cacheKey)) {
         const request = useHarness
           ? api<{ ok: boolean; available?: boolean; models?: AgentModel[]; error?: string }>(
-              `/harnesses/${encodeURIComponent(harnessId!)}/models`,
+              `/harnesses/${encodeURIComponent(effectiveHarnessId!)}/models`,
               { providerId },
             )
               .then<ModelDiscovery>((result) =>
@@ -163,23 +180,28 @@ export function ExecutionProfilesEditor({
       }
       return codexCache.current.get(cacheKey)!;
     },
-    [providers, t],
+    [harnesses, providers, t],
   );
 
   useEffect(() => {
     if (!draft || draft.agentKind === 'codex') return;
     let active = true;
+    const effectiveHarnessId = draft.harnessId ?? defaultHarnessIdForDriver(draft.agentKind);
+    const harnessRecord = effectiveHarnessId
+      ? harnesses.find((item) => item.id === effectiveHarnessId)
+      : undefined;
     const useHarness = Boolean(
-      draft.harnessId &&
+      effectiveHarnessId &&
         (draft.agentKind === 'claude' ||
           draft.agentKind === 'acp' ||
-          !isBuiltInDefaultHarness('omp', draft.harnessId)),
+          !isBuiltInDefaultHarness('omp', effectiveHarnessId) ||
+          hasCustomHarnessOverrides(harnessRecord)),
     );
     const key = `${draft.agentKind}:${draft.harnessId ?? ''}`;
     setAgentLoading(true);
     const request = useHarness
       ? api<{ models?: AgentModel[]; available?: boolean; ok?: boolean; error?: string }>(
-          `/harnesses/${encodeURIComponent(draft.harnessId!)}/models`,
+          `/harnesses/${encodeURIComponent(effectiveHarnessId!)}/models`,
           {},
         )
       : api<{ models?: AgentModel[]; available?: boolean; ok?: boolean; error?: string }>(
@@ -212,7 +234,7 @@ export function ExecutionProfilesEditor({
     return () => {
       active = false;
     };
-  }, [draft?.agentKind, draft?.harnessId, agentRevision]);
+  }, [draft?.agentKind, draft?.harnessId, harnesses, agentRevision]);
 
   useEffect(() => {
     if (!draft || draft.agentKind !== 'codex') return;

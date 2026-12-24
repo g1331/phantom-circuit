@@ -832,6 +832,7 @@ function App() {
                     settings={state.settings}
                     agent={projectAgent}
                     harnessId={coordinationSelection?.harnessId}
+                    harnesses={state.harnesses}
                     profile={pmProfile}
                     onSave={reload}
                   />
