@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -28,6 +28,9 @@ import { Engine } from '../src/server/engine.ts';
 import { Previews } from '../src/server/preview.ts';
 import { createApp } from '../src/server/app.ts';
 import { runDoctor, type DoctorDependencies } from '../src/server/doctor.ts';
+import { applyAuthorityHold, buildControlPlaneSnapshot } from '../src/server/control-plane.ts';
+import { GitHubFollowUps } from '../src/server/github-follow-ups.ts';
+import { FollowUps } from '../src/server/follow-ups.ts';
 import { Codex } from '../src/server/codex.ts';
 import { command } from '../src/server/process.ts';
 import { seedGitRepo } from './git-fixture.ts';
@@ -110,6 +113,24 @@ test('sandbox policy schema validates Docker config and rejects forbidden secret
     'DOCKER_HOST',
     'CODEX_HOME',
     'CLAUDE_CONFIG_DIR',
+    'PATH',
+    'HOME',
+    'USERPROFILE',
+    'SHELL',
+    'COMSPEC',
+    'GIT_SSH_COMMAND',
+    'GIT_ASKPASS',
+    'SSH_ASKPASS',
+    'GIT_EXEC_PATH',
+    'GH_CONFIG_DIR',
+    'ACP_CONFIG_DIR',
+    'XDG_CONFIG_HOME',
+    'NODE_EXTRA_CA_CERTS',
+    'PYTHONSTARTUP',
+    'PERL5LIB',
+    'RUBYLIB',
+    'ELECTRON_RUN_AS_NODE',
+    'NETRC',
   ];
   for (const key of forbiddenKeys) {
     assert.equal(isForbiddenSandboxEnvKey(key), true, `expected ${key} to be forbidden`);
@@ -279,9 +300,17 @@ test('buildDockerRunArgs blocks host credential, mirror, parent workspace, dataD
     '--privileged',
     '/home/alice/.ssh',
     '/home/alice/.ssh/keys',
+    '/home/alice/.config',
     '/home/alice/.config/gh',
     'C:\\Users\\alice\\.ssh',
+    'C:\\Users\\alice\\.config',
     'C:\\Users\\alice\\.config\\gh',
+    'C:\\Users\\alice\\AppData',
+    'C:\\Users\\alice\\AppData\\Roaming',
+    'C:\\Users\\alice\\AppData\\Roaming\\GitHub CLI',
+    'C:\\Users\\alice\\AppData\\Local',
+    'C:\\Users\\alice\\AppData\\Local\\Temp',
+    'C:\\Users\\alice\\AppData\\Local\\GitHub CLI',
     '/home/alice/.phantom',
     '/home/alice/.phantom/secrets',
     '/home/alice/.phantom/workspaces',
@@ -315,6 +344,149 @@ test('buildDockerRunArgs blocks host credential, mirror, parent workspace, dataD
       `expected dangerous mount path ${JSON.stringify(badPath)} to be rejected`,
     );
   }
+
+  // Non-.phantom dataDir MUST enforce workspaces depth < 3 even without forbiddenHostPaths
+  assert.throws(
+    () =>
+      buildDockerRunArgs({
+        config: baseConfig,
+        worktreePath: `${dataDir}/workspaces/repo-1`,
+        command: ['echo', 'ok'],
+        writable: false,
+        dataDir,
+      }),
+    Fault,
+  );
+  const allowedUnderCustomDataDir = buildDockerRunArgs({
+    config: baseConfig,
+    worktreePath: `${dataDir}/workspaces/repo-1/task-1`,
+    command: ['echo', 'ok'],
+    writable: false,
+    dataDir,
+  });
+  assert.ok(
+    allowedUnderCustomDataDir.includes(`${dataDir}/workspaces/repo-1/task-1:/workspace:ro`),
+  );
+});
+
+test('runInSandbox rejects symlink/junction mount escapes and fails closed on Docker exit 125 / daemon errors', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'phantom-sandbox-symlink-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const sensitiveSsh = join(root, '.ssh');
+  const sensitiveMirror = join(root, 'workspaces', 'repo-1', 'mirror.git');
+  const benignWorktree = join(root, 'workspaces', 'repo-1', 'task-1');
+  await mkdir(sensitiveSsh, { recursive: true });
+  await mkdir(sensitiveMirror, { recursive: true });
+  await mkdir(benignWorktree, { recursive: true });
+
+  const linkToSsh = join(root, 'workspaces', 'repo-1', 'task-link-ssh');
+  const linkToBenign = join(root, 'workspaces', 'repo-1', 'task-link-benign');
+  const linkParentToMirror = join(root, 'workspaces', 'repo-1', 'parent-link-mirror');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  await symlink(sensitiveSsh, linkToSsh, linkType);
+  await symlink(benignWorktree, linkToBenign, linkType);
+  await symlink(sensitiveMirror, linkParentToMirror, linkType);
+
+  const dockerPolicy: SandboxPolicy = {
+    mode: 'docker',
+    requireForAuto: true,
+    docker: { image: 'node:24-alpine', network: 'none' },
+  };
+
+  let dockerInvoked = false;
+  const trackingExec: SandboxExec = async () => {
+    dockerInvoked = true;
+    return { code: 0, stdout: 'ok', stderr: '' };
+  };
+
+  // Direct symlink/junction targeting ~/.ssh or a benign dir must be rejected before docker runs.
+  for (const escapePath of [linkToSsh, linkToBenign, join(linkParentToMirror, 'nested-child')]) {
+    await assert.rejects(
+      () =>
+        runInSandbox(
+          dockerPolicy,
+          {
+            worktreePath: escapePath,
+            command: 'npm test',
+            writable: true,
+            dataDir: root,
+          },
+          trackingExec,
+          dockerAvailableReport(),
+        ),
+      Fault,
+      `expected symlink/junction path ${escapePath} to be rejected`,
+    );
+  }
+  assert.equal(dockerInvoked, false);
+
+  // Docker exit code 125 (daemon/image/mount error) must fail closed with 409 sandbox_unavailable.
+  await assert.rejects(
+    () =>
+      runInSandbox(
+        dockerPolicy,
+        {
+          worktreePath: benignWorktree,
+          command: 'npm test',
+          writable: true,
+          dataDir: root,
+        },
+        async () => ({
+          code: 125,
+          stdout: '',
+          stderr: 'docker: Error response from daemon: pull access denied for missing-image',
+        }),
+        dockerAvailableReport(),
+      ),
+    (error: unknown) =>
+      error instanceof Fault &&
+      error.status === 409 &&
+      error.descriptor?.code === 'sandbox_unavailable',
+  );
+
+  // Daemon-unreachable stderr on non-zero exit must also fail closed with 409 sandbox_unavailable.
+  await assert.rejects(
+    () =>
+      runInSandbox(
+        dockerPolicy,
+        {
+          worktreePath: benignWorktree,
+          command: 'npm test',
+          writable: true,
+          dataDir: root,
+        },
+        async () => ({
+          code: 1,
+          stdout: '',
+          stderr: 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock',
+        }),
+        dockerAvailableReport(),
+      ),
+    (error: unknown) =>
+      error instanceof Fault &&
+      error.status === 409 &&
+      error.descriptor?.code === 'sandbox_unavailable',
+  );
+
+  // Ordinary failing test inside container (exit 1 without daemon error) remains normal test result.
+  const testFail = await runInSandbox(
+    dockerPolicy,
+    {
+      worktreePath: benignWorktree,
+      command: 'npm test',
+      writable: true,
+      dataDir: root,
+    },
+    async () => ({
+      code: 1,
+      stdout: 'AssertionError: expected 2 to equal 3',
+      stderr: '',
+    }),
+    dockerAvailableReport(),
+  );
+  assert.equal(testFail.code, 1);
+  assert.equal(testFail.mode, 'docker');
 });
 
 test('probeSandboxes distinguishes available Docker, missing binary, and stopped daemon', async () => {
@@ -489,12 +661,19 @@ test('Workspaces.verify runs inside Docker sandbox when configured and fails clo
 
   const dockerCalls: { binary: string; args: string[] }[] = [];
   let dockerOnline = true;
+  let probeCount = 0;
+  let dockerExitCode = 0;
+  let dockerStderr = '';
   const ws = new Workspaces(join(root, 'workspaces'), store, {
-    sandboxProbe: async () =>
-      dockerOnline ? dockerAvailableReport('27.3.1') : dockerUnavailableReport('daemon stopped'),
+    sandboxProbe: async () => {
+      probeCount++;
+      return dockerOnline
+        ? dockerAvailableReport('27.3.1')
+        : dockerUnavailableReport('daemon stopped');
+    },
     sandboxExec: async (binary, args) => {
       dockerCalls.push({ binary, args });
-      return { code: 0, stdout: 'ok in docker\n', stderr: '' };
+      return { code: dockerExitCode, stdout: 'ok in docker\n', stderr: dockerStderr };
     },
   });
 
@@ -523,6 +702,7 @@ test('Workspaces.verify runs inside Docker sandbox when configured and fails clo
 
   const evidence = await ws.verify(store.task(task.id));
   assert.equal(evidence.length, 2);
+  assert.equal(probeCount, 1, 'verify() should probe Docker once, not redundantly per command');
   assert.equal(evidence[0].command, 'npm run build');
   assert.equal(evidence[0].exitCode, 0);
   assert.match(evidence[0].output, /ok in docker/);
@@ -538,7 +718,21 @@ test('Workspaces.verify runs inside Docker sandbox when configured and fails clo
     assert.ok(call.args.includes(`${prepared.worktree!}:/workspace:rw`));
   }
 
+  // Docker exit code 125 during verify MUST fail closed as sandbox_unavailable, not failing test evidence!
+  dockerExitCode = 125;
+  dockerStderr = 'docker: Error response from daemon: image not found';
+  await assert.rejects(
+    () => ws.verify(store.task(task.id)),
+    (error: unknown) =>
+      error instanceof Fault &&
+      error.status === 409 &&
+      error.descriptor?.code === 'sandbox_unavailable',
+  );
+  dockerExitCode = 0;
+  dockerStderr = '';
+
   // Now simulate Docker going offline: verify MUST fail closed with 409 sandbox_unavailable, never falling back!
+  const callsBeforeOffline = dockerCalls.length;
   dockerOnline = false;
   await assert.rejects(
     () => ws.verify(store.task(task.id)),
@@ -547,7 +741,7 @@ test('Workspaces.verify runs inside Docker sandbox when configured and fails clo
       error.status === 409 &&
       error.descriptor?.code === 'sandbox_unavailable',
   );
-  assert.equal(dockerCalls.length, 2);
+  assert.equal(dockerCalls.length, callsBeforeOffline);
 
   // An auto-maintenance Task on a worktree repo with requireForAuto=true MUST fail closed with sandbox_required_for_auto!
   store.saveRepoSandboxPolicy(repo.id, { mode: 'worktree', requireForAuto: true });
@@ -767,6 +961,112 @@ test('M3 auto maintenance fails closed on sandbox_required_for_auto and sandbox_
       error.descriptor?.code === 'sandbox_unavailable',
   );
   assert.equal(agentStarted, false);
+
+  // Case 5: Control-plane convergence — sandbox holds preserve authorityCode audit reason,
+  // preserve pausedByUser: true, surface as high attention, and hold GitHubFollowUps.reply cleanly.
+  const controlEvent = store.taskEvents(dockerTask.id).findLast((ev) => ev.control);
+  assert.equal(controlEvent?.control?.reason, 'sandbox_unavailable');
+  assert.equal(store.list('incident').length, 0, 'sandbox hold must not create spurious Incidents');
+
+  const cpSnapshot = buildControlPlaneSnapshot(store, project.id);
+  const sandboxAttention = cpSnapshot.attention.find((item) => item.taskId === dockerTask.id);
+  assert.ok(sandboxAttention, 'sandbox-held Task must appear in control-plane attention');
+  assert.equal(sandboxAttention.severity, 'high');
+  assert.equal(sandboxAttention.code, 'sandbox_unavailable');
+
+  // User pause is unconditionally preserved even if a sandbox hold error arrives
+  store.control(dockerTask.id, 'pause', { source: 'user', reason: 'manual_user_pause' });
+  const userPausedHold = applyAuthorityHold(store, {}, store.task(dockerTask.id), {
+    error: new Fault('容器沙箱不可用', 409, { code: 'sandbox_unavailable' }),
+    phase: 'continue',
+    reason: 'maintenance_authority_invalid',
+  });
+  assert.equal(userPausedHold.handled, true);
+  assert.equal(userPausedHold.disposition, 'user_pause');
+  assert.equal(store.task(dockerTask.id).pausedByUser, true);
+
+  // Non-user-paused Task held by oncall updates cleanly to sandbox_unavailable without spurious Incident
+  const oncallTask = store.createTask({
+    projectId: project.id,
+    repoId: repo.id,
+    sourceMessageId: userMsg.id,
+    title: 'Oncall sandbox hold',
+    spec: 'Verify rerun_validation sandbox hold',
+    acceptance: ['Holds cleanly'],
+    dependencies: [],
+    kind: 'backend',
+    complexity: 'normal',
+    priority: 0,
+  });
+  store.updateTaskControl(
+    oncallTask.id,
+    { control: 'paused', pausedByUser: false, blocked: '正式验证未通过，开发正在排查' },
+    'pause',
+    { source: 'host', reason: 'oncall' },
+  );
+  const oncallHold = applyAuthorityHold(store, {}, store.task(oncallTask.id), {
+    error: new Fault('容器沙箱不可用', 409, { code: 'sandbox_unavailable' }),
+    phase: 'continue',
+    reason: 'maintenance_authority_invalid',
+  });
+  assert.equal(oncallHold.handled, true);
+  assert.equal(oncallHold.disposition, 'authority_held');
+  assert.equal(store.task(oncallTask.id).blockedDescriptor?.code, 'sandbox_unavailable');
+  assert.equal(store.task(oncallTask.id).pausedByUser, false);
+  assert.equal(store.list('incident').length, 0);
+
+  // GitHubFollowUps.reply(id, false) holds cleanly on sandbox_required_for_auto without throwing
+  store.saveRepoSandboxPolicy(repo.id, { mode: 'worktree', requireForAuto: true });
+  const rule = engine.maintenance.rules(repo.id)[0];
+  const obs = store.list('maintenanceObservation')[0];
+  const cand = store.get('maintenanceCandidate', obs.candidateId)!;
+  store.updateTask(oncallTask.id, {
+    stage: 'done',
+    control: 'active',
+    maintenanceOrigin: {
+      kind: 'issue',
+      repoId: repo.id,
+      projectId: project.id,
+      ruleId: rule.ruleId,
+      ruleName: rule.name,
+      authorizationVersionId: rule.id,
+      policyVersion: rule.version,
+      candidateId: cand.id,
+      observationId: obs.id,
+      candidateKey: obs.candidateKey ?? `${repo.id}:issue:55`,
+      candidateRevision: cand.revision,
+      selector: rule.selector,
+      minimumAgeMinutes: rule.minimumAgeMinutes,
+      scope: rule.scope,
+      sourceAgeMinutes: obs.sourceAgeMinutes,
+      url: cand.url,
+      actor: cand.actor ?? { id: 99, login: 'human-author', kind: 'user' },
+      issue: {
+        number: 55,
+        databaseId: cand.databaseId ?? 5500,
+        nodeId: cand.nodeId ?? 'I_sandbox_55',
+        url: cand.url,
+        title: cand.title,
+      },
+    },
+  });
+  const followUp = new FollowUps(store).receive(oncallTask.id, {
+    source: 'github',
+    kind: 'comment',
+    nativeId: 'comment-sandbox-hold-1',
+    revision: 'rev-1',
+    author: 'human-author',
+    body: 'Thanks!',
+    replyIssue: 55,
+  });
+  store.put('followUp', followUp.id, {
+    ...followUp,
+    status: 'resolved',
+    disposition: { action: 'ignore', reason: 'Acknowledged', at: new Date().toISOString() },
+    reply: { status: 'pending' },
+  });
+  await new GitHubFollowUps(store, new StubGitHub(store)).reply(followUp.id, false);
+  assert.equal(store.get('followUp', followUp.id)?.reply?.status, 'pending');
 });
 
 test('HTTP /api/sandbox/probe, PUT /api/repos/:id/sandbox persistence, and runDoctor sandbox check', async (t) => {

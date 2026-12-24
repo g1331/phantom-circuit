@@ -1,4 +1,6 @@
+import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
 import {
   dockerSandboxConfigSchema,
   effectiveSandboxPolicy,
@@ -99,12 +101,14 @@ export const SANDBOX_TMPFS_SPEC = '/tmp:rw,noexec,nosuid,size=256m';
 
 const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.ssh',
+  '.config',
   '.gnupg',
   '.aws',
   '.kube',
   '.docker',
   '.codex',
   '.claude',
+  'github cli',
 ]);
 
 const FORBIDDEN_PHANTOM_SUBDIRS = new Set([
@@ -190,6 +194,23 @@ function classifyDockerProbeError(stderr: string, stdout: string, code: number):
   return detail
     ? `Docker unavailable (exit ${code}): ${detail}`
     : `Docker unavailable (exit ${code})`;
+}
+
+function isDockerRuntimeUnavailableOutput(stderr: string, stdout: string, code: number): boolean {
+  if (code === 125) return true;
+  if (code === 0) return false;
+  const combined = `${stderr}\n${stdout}`.trim();
+  if (
+    (code === 127 || code === 9009) &&
+    /docker.*\b(?:not found|ENOENT)\b|\bdocker\b.*(?:is not recognized|不是内部或外部命令|无法将.*识别为)/i.test(
+      combined,
+    )
+  ) {
+    return true;
+  }
+  return /cannot connect to the docker daemon|error during connect|pipe\/docker_engine|docker\.sock|daemon is not running|is the docker daemon running|docker:\s*error response from daemon/i.test(
+    combined,
+  );
 }
 
 /**
@@ -310,12 +331,23 @@ function isSameOrAncestor(ancestor: ParsedAbsolutePath, target: ParsedAbsolutePa
 
 function isSensitiveSubtreePath(parsed: ParsedAbsolutePath): boolean {
   const lower = parsed.segments.map((segment) => segment.toLowerCase());
-  const last = lower.at(-1) ?? '';
-  if (last === 'mirror.git' || last.endsWith('.git')) return true;
+  if (lower.some((segment) => segment === 'mirror.git' || segment.endsWith('.git'))) return true;
   if (lower.some((segment) => FORBIDDEN_PATH_SEGMENTS.has(segment))) return true;
-  for (let i = 0; i < lower.length - 1; i++) {
+  for (let i = 0; i < lower.length; i++) {
     if (lower[i] === '.config' && lower[i + 1] === 'gh') return true;
-    if (lower[i] === '.phantom' && FORBIDDEN_PHANTOM_SUBDIRS.has(lower[i + 1])) return true;
+    if (lower[i] === '.phantom' && FORBIDDEN_PHANTOM_SUBDIRS.has(lower[i + 1] ?? '')) return true;
+    // Block Windows AppData roots and credential subtrees (e.g. AppData\Roaming\GitHub CLI),
+    // while still permitting specific task subdirectories under AppData\Local\Temp\<subdir>.
+    if (lower[i] === 'appdata') {
+      const rest = lower.slice(i + 1);
+      if (rest.length === 0) return true;
+      if (rest[0] === 'roaming' || rest[0] === 'locallow') return true;
+      if (rest[0] === 'local') {
+        if (rest.length === 1) return true;
+        if (rest[1] === 'temp' && rest.length === 2) return true;
+        if (rest[1] !== 'temp') return true;
+      }
+    }
   }
   return false;
 }
@@ -345,7 +377,7 @@ function validateSafeWorktreeMount(
     }
   }
 
-  // Never mount the user's home directory or an ancestor of it.
+  // Never mount the user's home directory (or an ancestor of it), or Windows APPDATA subtree.
   try {
     const home = parseAbsoluteHostPath(homedir());
     if (isSameOrAncestor(parsed, home)) {
@@ -354,12 +386,35 @@ function validateSafeWorktreeMount(
   } catch (error) {
     if (error instanceof Fault) throw error;
   }
+  if (process.env.APPDATA) {
+    try {
+      const appData = parseAbsoluteHostPath(process.env.APPDATA);
+      if (isSameOrAncestor(parsed, appData) || isSameOrAncestor(appData, parsed)) {
+        throw new Fault('安全拒绝：禁止挂载宿主机 AppData 凭据目录到容器', 400);
+      }
+    } catch (error) {
+      if (error instanceof Fault) throw error;
+    }
+  }
 
   const forbiddenCandidates: { raw: string; blockDescendants: boolean }[] = [];
   if (dataDir) {
-    forbiddenCandidates.push({ raw: dataDir, blockDescendants: false });
-    const sep = dataDir.includes('\\') ? '\\' : '/';
-    const base = dataDir.replace(/[\\/]+$/, '');
+    const parsedDataDir = parseAbsoluteHostPath(dataDir);
+    if (isSameOrAncestor(parsedDataDir, parsed)) {
+      const rest = lower.slice(parsedDataDir.segments.length);
+      if (rest.length === 0) {
+        throw new Fault('安全拒绝：禁止挂载 Phantom Circuit 数据根目录到容器', 400);
+      }
+      if (FORBIDDEN_PHANTOM_SUBDIRS.has(rest[0] ?? '')) {
+        throw new Fault('安全拒绝：禁止挂载 Phantom Circuit 受保护数据目录到容器', 400);
+      }
+      if (rest[0] === 'workspaces' && rest.length < 3) {
+        throw new Fault('安全拒绝：禁止挂载工作区父目录或仓库共享根目录到容器', 400);
+      }
+    }
+    forbiddenCandidates.push({ raw: parsedDataDir.cleaned, blockDescendants: false });
+    const sep = parsedDataDir.style === 'windows' ? '\\' : '/';
+    const base = parsedDataDir.cleaned.replace(/[\\/]+$/, '');
     forbiddenCandidates.push({ raw: `${base}${sep}workspaces`, blockDescendants: false });
     for (const sub of FORBIDDEN_PHANTOM_SUBDIRS) {
       forbiddenCandidates.push({ raw: `${base}${sep}${sub}`, blockDescendants: true });
@@ -565,6 +620,58 @@ export async function assertSandboxForExecution(
   return { mode: 'docker', policy: parsedPolicy.data, probe: report };
 }
 
+async function resolveCanonicalHostPath(
+  targetPath: string,
+  rejectTargetSymlink: boolean,
+): Promise<string> {
+  // Synthetic POSIX paths passed in unit tests on Windows cannot refer to Windows symlinks.
+  if (process.platform === 'win32' && targetPath.startsWith('/')) return targetPath;
+  try {
+    const info = await lstat(targetPath);
+    if (rejectTargetSymlink && info.isSymbolicLink()) {
+      throw new Fault('安全拒绝：沙箱工作区路径不能是符号链接或目录联接点', 400);
+    }
+    return await realpath(targetPath);
+  } catch (error) {
+    if (error instanceof Fault) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  // If the leaf does not exist yet (e.g. child under a symlinked/junctioned parent), resolve the
+  // nearest existing non-root ancestor so symlinked parents cannot bypass mount validation.
+  let cursor = targetPath;
+  const tail: string[] = [];
+  for (;;) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return targetPath;
+    const part = relative(parent, cursor);
+    if (part) tail.unshift(part);
+    cursor = parent;
+    if (dirname(cursor) === cursor) return targetPath;
+    try {
+      await lstat(cursor);
+      const canonicalAncestor = await realpath(cursor);
+      return tail.length ? join(canonicalAncestor, ...tail) : canonicalAncestor;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+    }
+  }
+}
+
+async function canonicalizeOptionalPath(targetPath: string): Promise<string[]> {
+  if (process.platform === 'win32' && targetPath.startsWith('/')) return [targetPath];
+  const results = [targetPath];
+  try {
+    const resolved = await realpath(targetPath);
+    if (resolved !== targetPath) results.push(resolved);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  return results;
+}
+
 /**
  * Dispatches command execution to either the host worktree shell or an isolated Docker container.
  * Always fails closed when `policy.mode === 'docker'` and Docker is unavailable, or when
@@ -650,25 +757,46 @@ export async function runInSandbox(
     }
   }
 
+  const canonicalWorktree = await resolveCanonicalHostPath(options.worktreePath, true);
+  const canonicalDataDirList = options.dataDir
+    ? await canonicalizeOptionalPath(options.dataDir)
+    : [];
+  const canonicalDataDir = canonicalDataDirList.at(-1);
+  const canonicalForbidden = new Set<string>(canonicalDataDirList);
+  for (const item of options.forbiddenHostPaths ?? []) {
+    if (!item?.trim()) continue;
+    for (const expanded of await canonicalizeOptionalPath(item)) {
+      canonicalForbidden.add(expanded);
+    }
+  }
+
   const args = buildDockerRunArgs({
     config: dockerConfig,
-    worktreePath: options.worktreePath,
+    worktreePath: canonicalWorktree,
     command: containerCommand,
     writable: options.writable ?? true,
     platform: options.platform,
     mcpEndpoint: options.mcpEndpoint,
     env: envSource,
-    dataDir: options.dataDir,
-    forbiddenHostPaths: options.forbiddenHostPaths,
+    dataDir: canonicalDataDir,
+    forbiddenHostPaths: [...canonicalForbidden],
   });
 
   const runner = exec ?? defaultSandboxExec;
   try {
     const result = await runner('docker', args, {
-      cwd: options.worktreePath,
+      cwd: canonicalWorktree,
       timeoutMs: options.timeoutMs ?? 600_000,
       signal: options.signal,
     });
+    if (isDockerRuntimeUnavailableOutput(result.stderr, result.stdout, result.code)) {
+      const detail = classifyDockerProbeError(result.stderr, result.stdout, result.code);
+      throw new Fault(`容器沙箱不可用，拒绝回退到宿主机执行：${detail}`, 409, {
+        code: 'sandbox_unavailable',
+        params: { mode: 'docker', exitCode: result.code },
+        detail,
+      });
+    }
     return { ...result, mode: 'docker' };
   } catch (error) {
     if (options.signal?.aborted) throw error;

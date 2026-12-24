@@ -14,6 +14,7 @@ import {
   submitReviewInput,
   type EngineHost,
 } from './engine-helpers.ts';
+import { applyAuthorityHold, evaluateWorkAuthority } from './control-plane.ts';
 
 export async function primaryPaths(host: EngineHost, task: Task) {
   const p = host.store.project(task.projectId);
@@ -171,21 +172,13 @@ export function launchReview(
     host.store.settings().reviewLimit
   )
     return;
-  if (latest.maintenanceOrigin) {
-    const auth = host.store.revalidateMaintenanceAuthority(latest.maintenanceOrigin, 'continue', {
-      taskId: latest.id,
+  const authority = evaluateWorkAuthority(host.store, latest, 'continue');
+  if (!authority.ok) {
+    applyAuthorityHold(host.store, host, latest, {
+      verdict: authority,
+      reason: authority.code,
     });
-    if (!auth.ok) {
-      if (auth.code === 'maintenance_admission_paused') return;
-      if (!latest.pausedByUser && latest.control === 'active')
-        host.block(
-          task.id,
-          auth.reason,
-          { source: 'host', reason: auth.code },
-          { code: auth.code, params: {}, detail: auth.reason },
-        );
-      return;
-    }
+    return;
   }
   const excludeModels = secondary
     ? revisionExcludedModels(host.store.list('run'), task, task.head, task.base)
@@ -237,23 +230,16 @@ export function launchReview(
     }
     run = claimed;
   } catch (error) {
-    const maintenanceHold =
-      error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_');
-    if (maintenanceHold) {
-      if (error.descriptor?.code !== 'maintenance_admission_paused') {
-        const live = host.store.task(task.id);
-        if (!live.pausedByUser && live.control === 'active')
-          host.block(
-            task.id,
-            error.message,
-            { source: 'host', reason: 'maintenance_authority_invalid' },
-            error.descriptor,
-          );
-      }
+    const hold = applyAuthorityHold(host.store, host, host.store.task(task.id), {
+      error,
+      phase: 'continue',
+      reason: 'maintenance_authority_invalid',
+    });
+    if (hold.handled) {
       host.mergeBusy.delete(marker);
       return;
     }
-    if (!host.store.task(task.id).pausedByUser) host.block(task.id, host.pauseReason(error));
+    host.block(task.id, host.pauseReason(error));
     void host.track(host.incidentForTask(task, error, `review:${axis}`));
     host.mergeBusy.delete(marker);
     return;
@@ -272,53 +258,13 @@ export async function handleReviewFailure(
   axis: ReviewResult['axis'],
   error: unknown,
 ) {
-  const latestRun = host.store.get('run', run.id);
-  const current = host.store.task(task.id);
-  if (
-    host.stopping ||
-    ['done', 'cancelled'].includes(current.stage) ||
-    externalDevelopmentHeld(current)
-  )
-    return;
-  const maintenanceCheck = current.maintenanceOrigin
-    ? host.store.revalidateMaintenanceAuthority(current.maintenanceOrigin, 'continue', {
-        taskId: current.id,
-      })
-    : undefined;
-  const maintenanceHold =
-    (error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_')) ||
-    (maintenanceCheck !== undefined && !maintenanceCheck.ok);
-  if (current.pausedByUser) return;
-  if (maintenanceHold) {
-    const code =
-      error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
-        ? error.descriptor.code
-        : maintenanceCheck && !maintenanceCheck.ok
-          ? maintenanceCheck.code
-          : 'maintenance_authority_invalid';
-    if (code === 'maintenance_admission_paused') return;
-    if (current.control === 'active') {
-      const detail =
-        error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
-          ? error.message
-          : maintenanceCheck && !maintenanceCheck.ok
-            ? maintenanceCheck.reason
-            : host.pauseReason(error);
-      host.store.updateTaskControl(
-        current.id,
-        {
-          control: 'paused',
-          pausedByUser: false,
-          blocked: detail,
-          blockedDescriptor: { code, detail },
-        },
-        'pause',
-        { source: 'host', reason: 'maintenance_authority_invalid' },
-      );
-    }
-    return;
-  }
-  if (latestRun?.status === 'paused' || latestRun?.status === 'interrupted') return;
+  const hold = applyAuthorityHold(host.store, host, task, {
+    error,
+    phase: 'continue',
+    run,
+    reason: 'maintenance_authority_invalid',
+  });
+  if (hold.handled) return;
   host.block(task.id, host.pauseReason(error));
   await host.incidentForRun(run, error, `review:${axis}`);
 }

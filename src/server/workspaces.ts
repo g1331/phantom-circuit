@@ -926,7 +926,7 @@ export class Workspaces {
       const repo = this.store.repo(task.repoId);
       const text = repo.commands.install;
       if (text) {
-        await assertSandboxForExecution(repo, {
+        const sandbox = await assertSandboxForExecution(repo, {
           isAutoMaintenance: !!task.maintenanceOrigin,
           probe: this.rootOptions.sandboxProbe,
           exec: this.rootOptions.sandboxExec,
@@ -948,7 +948,7 @@ export class Workspaces {
                   ],
                 },
                 this.rootOptions.sandboxExec,
-                this.rootOptions.sandboxProbe,
+                sandbox.probe,
               )
             : await shellCommand(text, task.worktree!, signal);
         if (r.code !== 0) throw new Fault(`依赖安装失败：${r.stderr || r.stdout}`);
@@ -1003,7 +1003,7 @@ export class Workspaces {
     }
     const before = await this.git(task.worktree, ['rev-parse', 'HEAD']);
     if (task.head !== before) throw new Fault('正式验证前提交已改变');
-    await assertSandboxForExecution(repo, {
+    const sandbox = await assertSandboxForExecution(repo, {
       isAutoMaintenance: !!task.maintenanceOrigin,
       probe: this.rootOptions.sandboxProbe,
       exec: this.rootOptions.sandboxExec,
@@ -1032,7 +1032,7 @@ export class Workspaces {
                   ],
                 },
                 this.rootOptions.sandboxExec,
-                this.rootOptions.sandboxProbe,
+                sandbox.probe,
               )
             : await shellCommand(text, task.worktree, signal, 30 * 60_000);
       } catch (e) {
