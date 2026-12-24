@@ -292,9 +292,26 @@ instead of fixed PM / Dev / Review role slots:
   execution profiles** (or `/api/projects/:id/execution-profiles`), and switch the active project's
   coordination model from the conversation composer control without modifying global profiles or
   unrelated capabilities.
-- **Live isolated acceptance evidence (pending coordinator integration)**: Isolated real-platform
-  GitHub acceptance (Branch / Issue / PR / Run / Reply links and screenshots) for Issue #115 will
-  be recorded here by the coordinator upon branch integration.
+- **Live isolated acceptance evidence**: Ran in an isolated temporary Store/workspace instance
+  against `g1331/phantom-circuit` targeting `acceptance/m2-execution-profiles` (preserving the
+  user's running service, `C:\Users\admin\.phantom`, and `master`):
+  - **Migration & continuity**: Pre-`#115` legacy global/project configs (including mixed
+    `inherit`/`override` `profileModes` and `secondaryReviewProfiles`) migrated into five
+    deduplicated execution profiles identically across repeated restarts; deleting all global and
+    project profiles left an existing bound owner (`thread-legacy-owner-1`, `gpt-6-luna / high`)
+    resuming its original session unchanged, while missing review profiles surfaced an actionable
+    refusal and resumed once restored.
+  - **Dynamic selection & live delivery**: With four manageable Codex execution profiles and zero
+    fixed role slots (`Codex Core` `gpt-6.2-sol`, `Research Scout` `gpt-6-luna`, `Primary Reviewer`
+    `gpt-6.2-astra`, `Secondary Reviewer` `gpt-6.1-terra`), one scoped `complex` Task ran through
+    dynamic coordination (`Codex Core`), work ownership (`Codex Core`), a bounded read-only
+    collaborator (`Research Scout` `gpt-6-luna`, capability `research`), result integration into
+    `docs/m2-profiles-acceptance.md`, local validation, real GitHub Actions
+    (`m2-profiles-real-acceptance`), Primary Review (`Primary Reviewer` `gpt-6.2-astra`), and
+    distinct-model Secondary Review (`Secondary Reviewer` `gpt-6.1-terra`, excluding
+    `gpt-6.2-sol` and `gpt-6.2-astra`) on fixed revision `b406f372565c74833ee9d3efe17aa185bc5c482a`,
+    then host squash-merged [PR #124](https://github.com/g1331/phantom-circuit/pull/124) into
+    `acceptance/m2-execution-profiles` (`fd88e8f0fed01b9cb702b5a81f950d6a8a3ff99b`).
 
 ### M3: Written-rule proactive maintenance
 
