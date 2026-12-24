@@ -55,7 +55,13 @@ _Avoid_: Code review
 **Provider**: An authenticated model upstream available to Phantom Circuit, either through the existing Codex login or a saved custom connection.
 _Avoid_: Model, profile
 
-**Project model profile**: A capability's Provider, model and reasoning effort, either following the global assignment or pinned by its Project.
+**Execution profile**: A user-managed runtime configuration naming an agent backend (`omp` or `codex`), Provider, model, reasoning effort, and applicable capabilities (`coordination`, `backend`, `frontend`, `fullstack`, `complex`, `research`, `review`), configured globally or overridden per Project without fixed role seats.
+_Avoid_: Fixed role slot, Agent backend, Provider
+
+**Execution selection**: The immutable snapshot recorded on a Run, Task owner, Collaboration, or ReviewResult capturing which execution profile was selected, which responsibility and capability matched, and why.
+_Avoid_: Live settings reference, team seat
+
+**Project model profile**: Legacy per-role model configuration retained only for idempotent migration and historical Run reading; superseded by Execution profile.
 _Avoid_: Agent backend, Provider
 
 **PM activity**: A durable, user-visible record of why the PM started acting and which observable step it is performing.

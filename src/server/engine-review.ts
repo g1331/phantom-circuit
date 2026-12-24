@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import { revisionExcludedModels } from '../shared/execution-profiles.ts';
 import { externalDevelopmentHeld } from '../shared/task-history.ts';
 import type { ReviewResult, Run, Task } from '../shared/types.ts';
 import { domainContext, instructions, taskPrompt } from './prompts.ts';
@@ -155,6 +156,13 @@ export function launchReview(
   secondary: boolean,
   clarificationId?: string,
 ) {
+  const latest = host.store.task(task.id);
+  if (
+    latest.pausedByUser ||
+    ['done', 'cancelled'].includes(latest.stage) ||
+    (!clarificationId && latest.control !== 'active')
+  )
+    return;
   const marker = `review:${task.id}:${axis}`;
   if (host.mergeBusy.has(marker)) return;
   if (host.store.activeRuns().some((r) => r.taskId === task.id && r.role === 'review')) return;
@@ -163,28 +171,50 @@ export function launchReview(
     host.store.settings().reviewLimit
   )
     return;
-  if (secondary) {
-    const selected = host.store.resolveEffectiveProfile(task.projectId, 'review', {
-      secondaryReview: true,
+  if (latest.maintenanceOrigin) {
+    const auth = host.store.revalidateMaintenanceAuthority(latest.maintenanceOrigin, 'continue', {
+      taskId: latest.id,
     });
-    const revisionKey = `${task.head ?? ''}:${task.base ?? ''}`;
-    const previousModels = host.store
-      .list('run')
-      .filter(
-        (run) =>
-          run.taskId === task.id &&
-          `${run.revision?.head ?? ''}:${run.revision?.base ?? ''}` === revisionKey &&
-          run.model &&
-          ((run.role === 'dev' && !run.secondaryReview) ||
-            (run.role === 'review' && !run.secondaryReview)),
-      )
-      // Provider aliases and effort changes do not make a distinct actual model.
-      .map((run) => run.model!.model);
-    const secondaryModel = selected.profile.model;
-    if (previousModels.includes(secondaryModel)) {
-      host.block(task.id, 'Secondary Review 必须使用与 Dev 和 Primary 不同的实际模型');
+    if (!auth.ok) {
+      host.block(
+        task.id,
+        auth.reason,
+        { source: 'host', reason: auth.code },
+        { code: auth.code, params: {}, detail: auth.reason },
+      );
       return;
     }
+  }
+  const excludeModels = secondary
+    ? revisionExcludedModels(host.store.list('run'), task, task.head, task.base)
+    : undefined;
+  const selection = host.store.resolveExecutionProfile(task.projectId, {
+    responsibility: 'review',
+    requestedCapability: 'review',
+    secondaryReview: secondary,
+    ...(excludeModels?.length ? { excludeModels } : {}),
+  });
+  if (!selection.ok) {
+    const descriptor = {
+      code: selection.code,
+      params: selection.params,
+      detail: selection.reason,
+    };
+    const incident = host.store.createIncident({
+      projectId: task.projectId,
+      taskId: task.id,
+      phase: `review:${axis}`,
+      message: selection.reason,
+      descriptor,
+      evidence: JSON.stringify({ taskId: task.id, axis, head: task.head, base: task.base }),
+    });
+    host.store.updateIncident(incident.id, {
+      status: 'waiting_user',
+      message: selection.reason,
+      descriptor,
+    });
+    host.block(task.id, selection.reason, { source: 'host', reason: selection.code }, descriptor);
+    return;
   }
   host.mergeBusy.add(marker);
   let run: Run;
@@ -192,7 +222,10 @@ export function launchReview(
     const claimed = clarificationId
       ? host.store.claimClarificationReview(clarificationId)
       : host.store.run('review', task.projectId, 'review', task, {
+          responsibility: 'review',
+          requestedCapability: 'review',
           ...(secondary ? { secondaryReview: true } : {}),
+          ...(excludeModels?.length ? { excludeModels } : {}),
           reviewAxis: axis,
           revision: { head: task.head, base: task.base },
         });
@@ -358,6 +391,8 @@ export async function runReview(
           id: item.id,
           objective: item.objective,
           mode: item.mode,
+          capability: item.capability ?? item.profile,
+          executionProfile: item.executionProfile?.profileName,
           profile: item.profile,
           status: item.status,
           ownerRunId: item.ownerRunId,
@@ -428,6 +463,7 @@ export async function runReview(
         modelIdentity: structuredClone(identity),
         agentKind: run.agentKind,
         agentVersion: run.agentVersion,
+        ...(run.executionProfile ? { executionProfile: structuredClone(run.executionProfile) } : {}),
       };
       const current = host.store.task(task.id);
       if (

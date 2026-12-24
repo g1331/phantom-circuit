@@ -3,6 +3,7 @@ import type { Collaboration, FollowUp } from '../shared/collaboration.ts';
 import type { Snapshot, Task } from '../shared/types.ts';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
+import { formatExecutionRationale } from './execution-selection.ts';
 import { MarkdownContent } from './markdown-content.tsx';
 
 interface Page {
@@ -40,6 +41,15 @@ export function WorkCollaboration({ task, state }: { task: Task; state: Snapshot
       )}
       {page?.assignments.map((item) => {
         const run = state.runs.find((candidate) => candidate.id === item.runId);
+        const selection = item.executionProfile ?? run?.executionProfile;
+        const rationale = formatExecutionRationale(selection, t);
+        const capability = selection?.matchedCapability ?? item.capability ?? item.profile;
+        const profileName = selection?.profileName;
+        const modelInfo = run
+          ? [run.agentKind, run.profileConfig?.model, run.profileConfig?.effort]
+              .filter(Boolean)
+              .join(' / ')
+          : '';
         return (
           <article key={item.id} className={`contribution-row state-${item.status}`}>
             <header>
@@ -55,16 +65,24 @@ export function WorkCollaboration({ task, state }: { task: Task; state: Snapshot
               </span>
             </header>
             <div className="muted">
-              {t('flow.contributor')} · {t(`profile.${item.profile}`)}
-              {run && (
+              {t('responsibility.collaborator')} ·{' '}
+              {t(
+                item.mode === 'read'
+                  ? 'execProfiles.delegationModeRead'
+                  : 'execProfiles.delegationModeWrite',
+              )}{' '}
+              · {t(`capability.${capability}`)}
+              {profileName && (
                 <>
-                  {' '}
-                  · {run.agentKind} / {run.profileConfig?.model}
+                  {' · '}
+                  {t('execProfiles.profile')}: {profileName}
                 </>
               )}
+              {modelInfo && <> · {modelInfo}</>}
               {' · '}
               <time dateTime={item.updatedAt}>{time(item.updatedAt)}</time>
             </div>
+            {rationale && <p className="muted contribution-rationale">{rationale}</p>}
             {item.error && <p className="error-text">{host(item.error)}</p>}
             <ContributionDetails taskId={task.id} kind="collaboration" id={item.id} />
           </article>

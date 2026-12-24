@@ -31,6 +31,8 @@ export type HostMessageCode =
   | 'project_not_found'
   | 'cross_project'
   | 'invalid_price'
+  | 'execution_profile_missing'
+  | 'secondary_review_model_diversity'
   | 'delivery_completed'
   | 'delivery_external_completed'
   | 'delivery_external_without_issue'
@@ -68,6 +70,12 @@ export type HostMessageParams = Record<string, string | number | boolean | null 
   limit?: string | number;
   field?: string;
   model?: string;
+  capability?: string;
+  capabilityLabel?: string;
+  responsibility?: string;
+  profileId?: string;
+  excludedModels?: string;
+  scope?: string;
 };
 
 /** A transport-safe descriptor. `legacy` is the raw, backward-compatible text. */
@@ -102,6 +110,10 @@ const templates: Record<HostLocale, Partial<Record<HostMessageCode, string>>> = 
     project_not_found: '项目不存在',
     cross_project: '跨项目操作被拒绝',
     invalid_price: '模型价格必须是非负十进制数',
+    execution_profile_missing:
+      '缺少满足当前能力（{capabilityLabel}）的可用执行配置，请先在设置中补充对应执行配置后再继续',
+    secondary_review_model_diversity:
+      '缺少与已用模型（{excludedModels}）不同的可用评审执行配置，请补充异模型评审配置后再继续',
     delivery_completed: '已交付「{title}」。\n{reference}{preview}',
     delivery_external_without_issue:
       '「{title}」已由外部交付，PR #{pr} 已合并。本机验证与评审保留原记录。',
@@ -157,6 +169,10 @@ const templates: Record<HostLocale, Partial<Record<HostMessageCode, string>>> = 
     project_not_found: 'Project not found',
     cross_project: 'Cross-project operation denied',
     invalid_price: 'Model prices must be non-negative decimal values',
+    execution_profile_missing:
+      'No eligible execution profile covers capability ({capability}); add or update an execution profile in Settings and resume',
+    secondary_review_model_diversity:
+      'No eligible review execution profile uses a model different from ({excludedModels}); add another review model and resume',
     delivery_completed: 'Delivered “{title}”.\n{reference}{preview}',
     delivery_external_without_issue:
       '“{title}” was delivered externally. PR #{pr} is merged. ' +

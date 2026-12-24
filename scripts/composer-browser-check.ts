@@ -204,7 +204,19 @@ export async function checkImagePreview(page: Page) {
 }
 
 export async function checkPMModels(page: Page, store: Store, projectId: string) {
-  const before = structuredClone(store.project(projectId));
+  const coordBefore = store.resolveExecutionProfile(projectId, {
+    responsibility: 'coordination',
+    requestedCapability: 'coordination',
+  });
+  const reviewBefore = store.resolveExecutionProfile(projectId, {
+    responsibility: 'review',
+    requestedCapability: 'review',
+  });
+  const backendBefore = store.resolveExecutionProfile(projectId, {
+    responsibility: 'owner',
+    requestedCapability: 'backend',
+  });
+  assert.equal(coordBefore.ok, true);
   const globalBefore = structuredClone(store.settings());
   const run = store.run('pm', projectId, 'pm');
   const runBefore = structuredClone(store.get('run', run.id));
@@ -223,16 +235,38 @@ export async function checkPMModels(page: Page, store: Store, projectId: string)
   await menu.getByRole('menuitemradio', { name: 'gpt-5.6-luna', exact: true }).waitFor();
   await menu.getByRole('menuitemradio', { name: 'gpt-5.6-luna', exact: true }).click();
   await menu.waitFor({ state: 'hidden' });
-  assert.equal(store.project(projectId).profiles.pm.model, 'gpt-5.6-luna');
+  const afterModel = store.resolveExecutionProfile(projectId, {
+    responsibility: 'coordination',
+    requestedCapability: 'coordination',
+  });
+  assert.equal(afterModel.ok && afterModel.profile.model, 'gpt-5.6-luna');
   await page.getByLabel('给协调者的消息', { exact: true }).fill('Draft survives model switching');
   await trigger.click();
   await menu.getByRole('menuitem').filter({ hasText: '推理档位' }).click();
   await menu.getByRole('menuitemradio', { name: 'low', exact: true }).click();
   await menu.waitFor({ state: 'hidden' });
-  assert.equal(store.project(projectId).profiles.pm.effort, 'low');
-  assert.equal(store.project(projectId).profileModes?.pm, 'pinned');
-  for (const role of ['backend', 'frontend', 'fullstack', 'complex', 'review'] as const)
-    assert.deepEqual(store.project(projectId).profiles[role], before.profiles[role]);
+  const afterEffort = store.resolveExecutionProfile(projectId, {
+    responsibility: 'coordination',
+    requestedCapability: 'coordination',
+  });
+  assert.equal(afterEffort.ok && afterEffort.profile.effort, 'low');
+  assert.equal(store.project(projectId).executionProfileMode, 'override');
+  const reviewAfter = store.resolveExecutionProfile(projectId, {
+    responsibility: 'review',
+    requestedCapability: 'review',
+  });
+  const backendAfter = store.resolveExecutionProfile(projectId, {
+    responsibility: 'owner',
+    requestedCapability: 'backend',
+  });
+  assert.deepEqual(
+    reviewAfter.ok ? reviewAfter.profile : undefined,
+    reviewBefore.ok ? reviewBefore.profile : undefined,
+  );
+  assert.deepEqual(
+    backendAfter.ok ? backendAfter.profile : undefined,
+    backendBefore.ok ? backendBefore.profile : undefined,
+  );
   assert.deepEqual(store.settings(), globalBefore);
   assert.deepEqual(
     store.get('run', run.id),
@@ -257,7 +291,11 @@ export async function checkPMModels(page: Page, store: Store, projectId: string)
   await menu.getByRole('menuitem').filter({ hasText: '推理档位' }).click();
   await menu.getByRole('menuitemradio', { name: 'max', exact: true }).click();
   await menu.getByText('Fixture model save failed', { exact: true }).waitFor();
-  assert.equal(store.project(projectId).profiles.pm.effort, 'low');
+  const unchanged = store.resolveExecutionProfile(projectId, {
+    responsibility: 'coordination',
+    requestedCapability: 'coordination',
+  });
+  assert.equal(unchanged.ok && unchanged.profile.effort, 'low');
   assert.equal(
     await menu
       .getByRole('menuitemradio', { name: 'low', exact: true })

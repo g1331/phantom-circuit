@@ -37,8 +37,16 @@ import {
 import { jsonSchema, reviewSchema } from './schemas.ts';
 import { MessageImages } from './images.ts';
 import { pmContext } from './pm-context.ts';
+import {
+  capabilityForTask,
+  executionCapabilityLabelsZh,
+  executionResponsibilityLabelsZh,
+  isUnconfiguredProfile,
+  ownerCapabilitiesForTask,
+} from '../shared/execution-profiles.ts';
 import type {
   Message,
+  MessageDescriptor,
   OwnerMessage,
   Run,
   Task,
@@ -182,7 +190,8 @@ export class Engine {
       pmTrigger: (run, source, message, summary) => this.pmTrigger(run, source, message, summary),
       pmContext: (projectId) => this.pmContext(projectId),
       technical: (task, question, trigger, urgent) => this.technical(task, question, trigger, urgent),
-      block: (taskId, reason, context) => this.block(taskId, reason, context),
+      block: (taskId, reason, context, descriptor) =>
+        this.block(taskId, reason, context, descriptor),
       rework: (task, reason, spend, phase) => this.rework(task, reason, spend, phase),
       incidentForRun: (run, error, phase, incidentId) =>
         this.incidentForRun(run, error, phase, incidentId),
@@ -589,6 +598,29 @@ export class Engine {
     });
     try {
       if (this.stopping) throw new Fault('Engine 正在停止', 409);
+      if (!this.injectedFactory && run.profileConfig && isUnconfiguredProfile(run.profileConfig)) {
+        const responsibility =
+          run.executionProfile?.responsibility ??
+          (run.role === 'pm'
+            ? 'coordination'
+            : run.role === 'review'
+              ? 'review'
+              : run.purpose === 'collaboration'
+                ? 'collaborator'
+                : 'owner');
+        const capability =
+          run.executionProfile?.requestedCapability ??
+          (run.role === 'pm' ? 'coordination' : run.role === 'review' ? 'review' : 'fullstack');
+        const scope = run.executionProfile?.scope === 'project' ? 'project' : 'global';
+        const capLabel = executionCapabilityLabelsZh[capability];
+        const respLabel = executionResponsibilityLabelsZh[responsibility];
+        const message = `当前${scope === 'project' ? '项目覆盖配置' : '全局执行配置'}中缺少满足${respLabel}目标（能力「${capLabel}」）的可用执行配置；请先新增或更新对应执行配置后再继续。`;
+        throw new Fault(message, 409, {
+          code: 'execution_profile_missing',
+          params: { responsibility, capability, capabilityLabel: capLabel, scope },
+          detail: message,
+        });
+      }
       if (run.ownerMessageId && run.agentKind === 'omp') {
         // The native fork must be the independent process's first session, with owner tools only.
       } else if (run.agentKind === 'omp' && !(c instanceof Codex)) {
@@ -1743,6 +1775,45 @@ export class Engine {
         const run = claim;
         void this.track(this.develop(run));
       }
+      // Surface missing execution profile directly when a Task is otherwise ready to claim.
+      for (const project of this.store.list('project')) {
+        const explanation = this.store.explainScheduling(project.id);
+        for (const entry of explanation.tasks) {
+          if (entry.reasons.length !== 1 || entry.reasons[0].code !== 'missingProfile') continue;
+          const task = this.store.task(entry.taskId);
+          if (task.control !== 'active' || task.blocked || task.ownerRunId) continue;
+          const selection = this.store.resolveExecutionProfile(project.id, {
+            responsibility: 'owner',
+            requestedCapability: capabilityForTask(task),
+            fallbackCapabilities: ownerCapabilitiesForTask(task),
+          });
+          if (selection.ok) continue;
+          const descriptor: MessageDescriptor = {
+            code: selection.code,
+            params: selection.params,
+            detail: selection.reason,
+          };
+          const incident = this.store.createIncident({
+            projectId: project.id,
+            taskId: task.id,
+            phase: 'profile',
+            message: selection.reason,
+            descriptor,
+            evidence: JSON.stringify({ taskId: task.id, capability: capabilityForTask(task) }),
+          });
+          this.store.updateIncident(incident.id, {
+            status: 'waiting_user',
+            message: selection.reason,
+            descriptor,
+          });
+          this.block(
+            task.id,
+            selection.reason,
+            { source: 'host', reason: selection.code },
+            descriptor,
+          );
+        }
+      }
       for (const task of this.store.list('task')) {
         if (historicalCompletionReason(task)) continue;
         if (externalDevelopmentHeld(task)) continue;
@@ -1936,6 +2007,7 @@ export class Engine {
     taskId: string,
     reason: string,
     context: TaskControlContext = { source: 'host', reason: 'task_blocked' },
+    descriptor?: MessageDescriptor,
   ) {
     const t = this.store.task(taskId);
     if (externalDevelopmentHeld(t)) return;
@@ -1946,12 +2018,14 @@ export class Engine {
         blocked: redact(reason),
         control: 'paused',
         pausedByUser: false,
-        blockedDescriptor: diagnosticDescriptor('task_blocked', reason),
+        blockedDescriptor: descriptor
+          ? structuredClone(descriptor)
+          : diagnosticDescriptor('task_blocked', reason),
       },
       'pause',
       context,
     );
-    this.store.event('blocked', reason, { projectId: t.projectId, taskId });
+    this.store.event('blocked', reason, { projectId: t.projectId, taskId }, descriptor);
   }
   private async incidentForRun(run: Run, error: unknown, phase: string, incidentId?: string) {
     if (run.taskId && externalDevelopmentHeld(this.store.task(run.taskId))) return;
@@ -1970,18 +2044,47 @@ export class Engine {
         });
     if (incident.assessmentRunId && (!incidentId || incident.assessmentRunId !== run.id))
       return incident;
-    // A model the provider no longer lists is a settings problem: the liaison cannot change
-    // settings and a retry fails the same way, so the user hears it directly.
+    // A missing/incompatible execution profile or retired model is a settings problem: the liaison
+    // cannot change settings and a retry fails the same way, so the user hears it directly.
+    if (
+      error instanceof Fault &&
+      ['execution_profile_missing', 'secondary_review_model_diversity'].includes(
+        error.descriptor?.code ?? '',
+      )
+    ) {
+      const descriptor = structuredClone(error.descriptor!);
+      this.store.updateIncident(incident.id, {
+        status: 'waiting_user',
+        message: error.message,
+        descriptor,
+      });
+      if (run.taskId)
+        this.block(run.taskId, error.message, { source: 'host', reason: descriptor.code }, descriptor);
+      return incident;
+    }
     if (error instanceof Fault && error.descriptor?.code === 'model_unavailable') {
       const roles: Record<Run['role'], string> = {
-        pm: '对接人',
-        dev: '开发',
-        review: '评审',
-        oncall: '值班',
+        pm: '协调',
+        dev: '工作负责',
+        review: '独立评审',
+        oncall: '排查',
       };
-      const message = `${roles[run.role]}使用的模型「${error.descriptor.params?.model}」已不在服务商的模型列表里。请在设置里给这个角色换一个可用的模型，然后恢复这项工作。`;
-      this.store.updateIncident(incident.id, { status: 'waiting_user', message });
-      if (run.taskId) this.block(run.taskId, message);
+      const label = run.executionProfile?.profileName
+        ? `执行配置「${run.executionProfile.profileName}」`
+        : roles[run.role];
+      const message = `${label}使用的模型「${error.descriptor.params?.model}」已不在服务商的模型列表里。请在设置里调整对应执行配置，然后恢复这项工作。`;
+      this.store.updateIncident(incident.id, {
+        status: 'waiting_user',
+        message,
+        descriptor: structuredClone(error.descriptor),
+      });
+      if (run.taskId)
+        this.block(
+          run.taskId,
+          message,
+          { source: 'host', reason: 'model_unavailable' },
+          error.descriptor,
+        );
       return incident;
     }
     let assessment: Run;
@@ -2083,6 +2186,21 @@ export class Engine {
       evidence: JSON.stringify({ taskId: task.id, head: task.head, base: task.base }),
     });
     if (incident.assessmentRunId) return incident;
+    if (
+      error instanceof Fault &&
+      ['execution_profile_missing', 'secondary_review_model_diversity'].includes(
+        error.descriptor?.code ?? '',
+      )
+    ) {
+      const descriptor = structuredClone(error.descriptor!);
+      this.store.updateIncident(incident.id, {
+        status: 'waiting_user',
+        message: error.message,
+        descriptor,
+      });
+      this.block(task.id, error.message, { source: 'host', reason: descriptor.code }, descriptor);
+      return incident;
+    }
     let assessment: Run;
     try {
       assessment = this.store.run('pm', task.projectId, 'pm', task, {
@@ -2343,16 +2461,33 @@ export class Engine {
       throw new Fault('开发还在工作，先暂停这项工作再换人接手', 409);
     if (t.control === 'paused') await this.resume(taskId, undefined, context);
     this.store.assertTaskExecutable(taskId);
+    const previousOwnerRunId = t.ownerRunId;
+    const nextEpoch = (t.ownerEpoch ?? 0) + 1;
+    // Cancel any queued/in-flight temporary collaborations owned by the outgoing owner.
+    for (const assignment of this.store.list('collaboration')) {
+      if (assignment.taskId !== t.id) continue;
+      if (previousOwnerRunId && assignment.ownerRunId !== previousOwnerRunId) continue;
+      if (!['queued', 'running'].includes(assignment.status)) continue;
+      if (assignment.runId) this.active.get(assignment.runId)?.abort.abort();
+      this.store.put('collaboration', assignment.id, {
+        ...assignment,
+        status: 'cancelled',
+        error: '工作负责人已更换，原负责人的临时协作已取消',
+        updatedAt: now(),
+      });
+    }
     this.store.updateTask(taskId, {
       devThreadId: undefined,
       ownerRunId: undefined,
+      ownerEpoch: nextEpoch,
+      ownerProfile: undefined,
       devThreadProviderId: undefined,
       devThreadAgentKind: undefined,
       devThreadProfileVersion: undefined,
       devThreadProfile: undefined,
       retries: 0,
     });
-    this.store.event('task', `换了一位开发接手「${t.title}」：从现有代码继续，返工轮次重新计算`, {
+    this.store.event('task', `已为「${t.title}」重新指派负责人：从现有代码继续，旧负责人已失效，返工轮次重新计算`, {
       projectId: t.projectId,
       taskId: t.id,
     });
@@ -2598,14 +2733,29 @@ export class Engine {
           feedback: [...t.feedback, guidance.guidance],
           ...(guidance.upgrade
             ? {
+                complexity: 'complex' as const,
                 profile: 'complex' as const,
-                routingReason: 'PM 根据阻塞证据升级至项目 complex 档位',
+                routingReason: '协调员根据阻塞证据升级为按「复杂架构」能力选择执行配置',
               }
             : {}),
         });
       }
       assertResumeAllowed();
       this.store.control(taskId, 'resume', context);
+      for (const incident of this.store.list('incident')) {
+        if (
+          incident.taskId === taskId &&
+          incident.status === 'waiting_user' &&
+          ['execution_profile_missing', 'secondary_review_model_diversity', 'model_unavailable'].includes(
+            incident.descriptor?.code ?? '',
+          )
+        ) {
+          this.store.updateIncident(incident.id, {
+            status: 'resolved',
+            message: `${incident.message}（工作已恢复，将按当前执行配置继续）`,
+          });
+        }
+      }
       return issueReconciliation;
     } catch (e) {
       const current = this.store.task(taskId);

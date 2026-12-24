@@ -11,6 +11,12 @@ import type {
 } from '../shared/maintenance.ts';
 import type { Collaboration, FollowUp } from '../shared/collaboration.ts';
 import type {
+  ExecutionCapability,
+  ExecutionResponsibility,
+  ExecutionSelectionRequest,
+  ExecutionSelectionResult,
+} from '../shared/execution-profiles.ts';
+import type {
   AccountAllowance,
   Clarification,
   CostEstimate,
@@ -94,6 +100,12 @@ export interface RunOptions {
   collaborationId?: string;
   workspacePath?: string;
   profile?: ProfileName;
+  responsibility?: ExecutionResponsibility;
+  requestedCapability?: ExecutionCapability;
+  fallbackCapabilities?: ExecutionCapability[];
+  preferredProfileId?: string;
+  excludeModels?: string[];
+  requireConfigured?: boolean;
   secondaryReview?: boolean;
   secondaryProfile?: Profile;
   secondaryReviewProfile?: Profile;
@@ -132,6 +144,10 @@ export interface StoreContext {
   repo(key: string): Repo;
   task(key: string): Task;
   settings(): Settings;
+  resolveExecutionProfile(
+    projectId: string,
+    request: ExecutionSelectionRequest,
+  ): ExecutionSelectionResult;
   event(
     type: string,
     message: string,

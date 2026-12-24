@@ -105,7 +105,7 @@ export const en = {
   'schedule.rules': 'Claim rules',
   'schedule.refreshing': 'Updating; showing the last successful result',
   'schedule.stale': 'Update failed; showing the last successful result',
-  'ui.projectModelSettings': 'Project model settings',
+  'ui.projectModelSettings': 'Project execution profiles',
   'ui.you': 'You',
   'ui.runNotice': 'Run notice',
   'ui.discussion': 'Discussion',
@@ -252,7 +252,7 @@ export const en = {
   'ui.cannotLoadProviders': 'Cannot load providers',
   'ui.providerManagement': 'Provider management',
   'ui.saveUpstreamConnectionsAndFetchModelsRole':
-    'Save upstream connections and fetch models. Role and project assignments are managed separately.',
+    'Save upstream connections and fetch models. Execution profiles and project overrides are managed separately.',
   'ui.selectProvider': 'Select provider',
   'ui.addProvider': 'Add provider',
   'ui.operationFailed': 'Operation failed',
@@ -280,7 +280,7 @@ export const en = {
   'ui.enterManuallyIfTheUpstreamDoesNot':
     'Enter manually if the upstream does not provide a model list',
   'ui.useThisToCheckModelIdsSaving':
-    'Use this to check model IDs. Saving a provider does not change role assignments.',
+    'Use this to check model IDs. Saving a provider does not change saved execution profiles.',
   'connection.failed': 'Cannot connect to local service',
   'request.failed': 'Request failed ({status})',
   'app.home': 'Phantom Circuit home',
