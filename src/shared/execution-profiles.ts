@@ -98,6 +98,7 @@ export interface ExecutionSelection {
   rationale: string;
   code?: string;
   capabilities?: ExecutionCapability[];
+  excludedModels?: string[];
 }
 
 export interface ExecutionSelectionRequest {
@@ -361,6 +362,7 @@ export function selectExecutionProfile(
           rationale: `按二次评审异模型要求（排除 ${excludedModels}）匹配能力「${capLabel}」并选中「${picked.name}」`,
           code: 'secondary_review_diverse',
           capabilities: [...picked.capabilities],
+          excludedModels: [...excluded],
         },
       };
     }
@@ -612,9 +614,12 @@ export function migrateLegacyProjectExecutionProfiles(
   const effectiveSecondary =
     projectAgentSecondary ??
     globalAgentSecondary ??
-    project.secondaryReviewProfile ??
-    settings.secondaryReviewProfile;
-  const globalSecondary = globalAgentSecondary ?? settings.secondaryReviewProfile;
+    (effectiveAgent === 'codex'
+      ? (project.secondaryReviewProfile ?? settings.secondaryReviewProfile)
+      : undefined);
+  const globalSecondary =
+    globalAgentSecondary ??
+    (effectiveAgent === 'codex' ? settings.secondaryReviewProfile : undefined);
   const hasCustomSecondary =
     !!effectiveSecondary &&
     !isUnconfiguredProfile(effectiveSecondary) &&

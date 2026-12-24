@@ -59,7 +59,7 @@ export function PMModelControl({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error>();
   const [revision, setRevision] = useState(0);
-  const providerId = profile?.providerId ?? '';
+  const providerId = profile?.providerId ?? (agent === 'codex' ? 'codex' : '');
   const catalog = useRef<{ key: string; revision: number; at: number }>(undefined);
   useEffect(() => {
     if (!open) return;

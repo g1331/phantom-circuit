@@ -1590,6 +1590,60 @@ export class Store {
     return run;
   }
 
+  /** Resume an interrupted temporary collaborator on its pinned session/profile without re-resolving current profiles. */
+  resumeCollaborationRun(
+    task: Task,
+    previous: Run,
+    options: { collaborationId: string; workspacePath?: string },
+  ): Run {
+    this.assertTaskExecutable(task.id);
+    if (
+      previous.taskId !== task.id ||
+      previous.purpose !== 'collaboration' ||
+      !previous.threadId ||
+      !previous.agentKind ||
+      !previous.profileConfig?.model ||
+      !previous.profileConfig.providerId ||
+      !previous.profileConfig.effort ||
+      (previous.agentKind === 'codex' && !previous.provider)
+    )
+      throw new Fault('暂时取不到该协作的历史会话绑定', 409);
+    const run: Run = {
+      teamInstructionsVersion: this.currentTeamInstructions(task.projectId).version,
+      id: id(),
+      projectId: task.projectId,
+      taskId: task.id,
+      repoId: task.repoId,
+      role: 'dev',
+      profile: previous.profile,
+      profileConfig: structuredClone(previous.profileConfig),
+      ...(previous.executionProfile
+        ? { executionProfile: structuredClone(previous.executionProfile) }
+        : {}),
+      ownerEpoch: previous.ownerEpoch ?? task.ownerEpoch ?? 0,
+      agentKind: previous.agentKind,
+      agentVersion: previous.agentVersion,
+      provider: structuredClone(previous.provider),
+      model: structuredClone(previous.model),
+      modelIdentity: structuredClone(previous.modelIdentity),
+      profileVersion: previous.profileVersion,
+      priceSnapshot: structuredClone(previous.priceSnapshot),
+      price: structuredClone(previous.price),
+      status: 'running',
+      startedAt: now(),
+      resumeThreadId: previous.threadId,
+      purpose: 'collaboration',
+      collaborationId: options.collaborationId,
+      workspacePath: options.workspacePath ?? previous.workspacePath,
+      sourceMessageId: task.sourceMessageId,
+      sourceIntent: this.get('message', task.sourceMessageId)?.intent,
+      revision: { head: task.head, base: task.base },
+    };
+    this.put('run', run.id, run);
+    this.changes.emit('run-start', run);
+    return run;
+  }
+
   run(
     role: Run['role'],
     projectId: string,

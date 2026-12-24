@@ -3,6 +3,7 @@ import type { Collaboration, FollowUp } from '../shared/collaboration.ts';
 import type { Snapshot, Task } from '../shared/types.ts';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
+import { formatExecutionRationale } from './execution-selection.ts';
 import { MarkdownContent } from './markdown-content.tsx';
 
 interface Page {
@@ -41,6 +42,7 @@ export function WorkCollaboration({ task, state }: { task: Task; state: Snapshot
       {page?.assignments.map((item) => {
         const run = state.runs.find((candidate) => candidate.id === item.runId);
         const selection = item.executionProfile ?? run?.executionProfile;
+        const rationale = formatExecutionRationale(selection, t);
         const capability = selection?.matchedCapability ?? item.capability ?? item.profile;
         const profileName = selection?.profileName;
         const modelInfo = run
@@ -80,9 +82,7 @@ export function WorkCollaboration({ task, state }: { task: Task; state: Snapshot
               {' · '}
               <time dateTime={item.updatedAt}>{time(item.updatedAt)}</time>
             </div>
-            {selection?.rationale && (
-              <p className="muted contribution-rationale">{selection.rationale}</p>
-            )}
+            {rationale && <p className="muted contribution-rationale">{rationale}</p>}
             {item.error && <p className="error-text">{host(item.error)}</p>}
             <ContributionDetails taskId={task.id} kind="collaboration" id={item.id} />
           </article>

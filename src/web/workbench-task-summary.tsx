@@ -8,6 +8,7 @@ import { routeHref } from './route.ts';
 import { workNodes } from './workbench-model.ts';
 import { deliveryPRUrl } from './engineering-reference.tsx';
 import { eventText } from './event-text.ts';
+import { formatExecutionRationale } from './execution-selection.ts';
 
 export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
   const copy = useLocale();
@@ -21,6 +22,7 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
   const entry = summaries.entries.find((item) => item.input.id === task.issueOrigin?.inputId);
   const owner = state.runs.find((run) => run.id === task.ownerRunId);
   const ownerSelection = task.ownerProfile ?? owner?.executionProfile;
+  const ownerRationale = formatExecutionRationale(ownerSelection, t);
   const ownerModel = owner?.modelIdentity?.model ?? owner?.model?.model ?? owner?.profileConfig?.model;
   const ownerEffort = owner?.modelIdentity?.effort ?? owner?.profileConfig?.effort;
   const ownerProfileLine = [
@@ -115,11 +117,9 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
             {(ownerSelection || ownerModel) && (
               <div>
                 <dt>{t('flow.executionProfile')}</dt>
-                <dd title={ownerSelection?.rationale}>
+                <dd title={ownerRationale || undefined}>
                   <span>{ownerProfileLine}</span>
-                  {ownerSelection?.rationale && (
-                    <small className="fact-rationale">{ownerSelection.rationale}</small>
-                  )}
+                  {ownerRationale && <small className="fact-rationale">{ownerRationale}</small>}
                 </dd>
               </div>
             )}

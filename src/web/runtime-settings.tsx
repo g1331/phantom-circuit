@@ -43,9 +43,9 @@ export function AgentFields({
           </label>
         )}
         <label>
-          {t('execProfiles.agent')}
+          {t('runtime.probeAgent')}
           <select
-            aria-label={t('execProfiles.agent')}
+            aria-label={t('runtime.probeAgent')}
             value={agent}
             onChange={(event) => setAgent(event.target.value as AgentKind)}
           >
@@ -55,7 +55,7 @@ export function AgentFields({
         </label>
       </div>
       <div className="runtime-summary">
-        <p role="status">{t('runtime.effective', { agent: agentName(agent) })}</p>
+        <p role="status">{t('runtime.probeTarget', { agent: agentName(agent) })}</p>
         <button
           className="secondary-button"
           type="button"

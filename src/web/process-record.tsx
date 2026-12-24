@@ -19,6 +19,7 @@ import { isRunning } from './sidebar.tsx';
 import { unset } from './ui.tsx';
 import { useWhen } from './work-list.tsx';
 import { eventText } from './event-text.ts';
+import { formatExecutionRationale } from './execution-selection.ts';
 import { runTiming, taskTiming } from '../shared/run-timing.ts';
 
 const tokenFields = {
@@ -140,7 +141,10 @@ function RunFacts({ run, cost }: { run: Run; cost?: CostEstimate }) {
                       ] as [string, string],
                     ]
                   : []),
-                [t('execProfiles.rationale'), selection.rationale] as [string, string],
+                [t('execProfiles.rationale'), formatExecutionRationale(selection, t)] as [
+                  string,
+                  string,
+                ],
               ]
             : []),
           [t('runtime.agent'), run.agentKind ?? identity?.agentKind ?? t('usage.unknown')],

@@ -20,6 +20,7 @@ import {
 import { MarkdownContent } from './markdown-content.tsx';
 import { Clamp } from './fold.tsx';
 import { useLocale } from './locale/provider.tsx';
+import { formatExecutionRationale } from './execution-selection.ts';
 import { EngineeringReference } from './engineering-reference.tsx';
 
 type Tone = 'pass' | 'fail' | 'pending' | 'merged' | 'attention';
@@ -168,7 +169,7 @@ export function Receipt({ task, state }: { task: Task; state: Snapshot }) {
                   }`}
                   key={r.runId ?? r.axis}
                 >
-                  <p className="receipt-note" title={selection?.rationale}>
+                  <p className="receipt-note" title={formatExecutionRationale(selection, t) || undefined}>
                     <strong>
                       {r.verdict === 'needs_user'
                         ? t('review.needsUser')

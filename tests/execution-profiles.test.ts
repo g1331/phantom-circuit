@@ -13,7 +13,9 @@ import { createApp } from '../src/server/app.ts';
 import { Codex } from '../src/server/codex.ts';
 import { OmpBackend } from '../src/server/omp.ts';
 import { Collaborations } from '../src/server/collaboration.ts';
+import { executeCollaboration } from '../src/server/engine-dev.ts';
 import { bootstrapAgentSettings, clearAgentSettingsCache } from '../src/server/agent-settings.ts';
+import { migrateLegacyProjectExecutionProfiles } from '../src/shared/execution-profiles.ts';
 import { profileProtocol } from './profile-protocol.ts';
 
 async function httpFixture(t: any) {
@@ -842,4 +844,282 @@ test('existing work keeps native session and binding after profile edit/delete, 
   // Historical run snapshot from firstRun remains readable!
   assert.equal(store.get('run', firstRun.id)?.executionProfile?.profileName, 'Initial Owner Profile');
   assert.equal(store.get('run', firstRun.id)?.profileConfig?.model, 'model-v1');
+});
+
+test('interrupted temporary collaborator resumes its pinned session and profile even after the original execution profile is deleted', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'phantom-collab-resume-'));
+  const store = new Store(join(root, 'state.sqlite'));
+  t.after(async () => {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  store.saveExecutionProfiles([
+    {
+      id: 'owner-prof',
+      name: 'Owner Primary',
+      agentKind: 'codex',
+      providerId: 'codex',
+      model: 'gpt-owner',
+      effort: 'medium',
+      capabilities: ['coordination', 'backend'],
+    },
+    {
+      id: 'collab-prof',
+      name: 'Pinned Research Helper',
+      agentKind: 'omp',
+      providerId: 'native-omp',
+      model: 'omp-helper-v1',
+      effort: 'low',
+      capabilities: ['research'],
+    },
+  ]);
+  const project = store.createProject('Collab Resume', '');
+  const repo = store.createRepo({
+    projectId: project.id,
+    name: 'repo',
+    path: join(root, 'repo'),
+    github: 'fixture/collab-resume',
+    defaultBranch: 'main',
+    authorized: true,
+  });
+  store.patchRepo(repo.id, { enabled: true, devLimit: 4 });
+  const msg = store.addMessage(project.id, 'user', 'Build feature', 'implement');
+  const task = store.createTask({
+    projectId: project.id,
+    repoId: repo.id,
+    sourceMessageId: msg.id,
+    title: 'Feature with collaborator',
+    spec: 'Spec',
+    acceptance: ['Done'],
+    dependencies: [],
+    kind: 'backend',
+    complexity: 'normal',
+    priority: 0,
+  });
+  const ownerRun = store.claimNext()!;
+  store.updateTask(task.id, { worktree: join(root, 'wt') });
+  store.bindRunThread(ownerRun, 'owner-thread-1');
+
+  const collaborations = new Collaborations(store, join(root, 'collab'));
+  const assignment = await collaborations.create(ownerRun, {
+    requestKey: 'research-resume-1',
+    objective: 'Inspect migration invariants',
+    mode: 'read',
+    profileId: 'collab-prof',
+  });
+  const initialCollabRun = store.run('dev', project.id, assignment.profile, store.task(task.id), {
+    purpose: 'collaboration',
+    responsibility: 'collaborator',
+    requestedCapability: 'research',
+    preferredProfileId: 'collab-prof',
+    collaborationId: assignment.id,
+    workspacePath: join(root, 'collab-wt'),
+  });
+  store.put('run', initialCollabRun.id, {
+    ...initialCollabRun,
+    threadId: 'pinned-collab-session-v1',
+    status: 'interrupted',
+  });
+  collaborations.update(assignment.id, {
+    runId: initialCollabRun.id,
+    worktree: join(root, 'collab-wt'),
+    base: 'base-sha',
+    status: 'failed',
+  });
+
+  // Delete ALL execution profiles so dynamic re-resolution would fail with 409 execution_profile_missing.
+  store.saveExecutionProfiles([]);
+  assert.deepEqual(store.settings().executionProfiles, []);
+
+  // Retry via executeCollaboration: must reuse pinned native session/backend/model/executionProfile!
+  let resumedRun: any;
+  let passedThreadId: string | undefined;
+  let passedModel: string | undefined;
+  const host: any = {
+    store,
+    workspaces: { root: join(root, 'collab') },
+    active: new Map(),
+    track: <T>(p: Promise<T>) => p,
+    withAgent: async (run: any, fn: any) => {
+      resumedRun = run;
+      const fakeAgent = {
+        thread: async (opts: any) => {
+          passedThreadId = opts.threadId;
+          passedModel = opts.profile.model;
+          return opts.threadId;
+        },
+        turn: async () => 'Collaborator resumed cleanly',
+      };
+      return await fn(fakeAgent, new AbortController().signal);
+    },
+    saveThread: (run: any, threadId: string) => store.bindRunThread(run, threadId),
+    onTurn: () => () => {},
+  };
+
+  const completed = await executeCollaboration(
+    host,
+    ownerRun,
+    store.get('collaboration', assignment.id)!,
+    new AbortController().signal,
+  );
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.result, 'Collaborator resumed cleanly');
+  assert.equal(resumedRun.resumeThreadId, 'pinned-collab-session-v1');
+  assert.equal(passedThreadId, 'pinned-collab-session-v1');
+  assert.equal(resumedRun.agentKind, 'omp');
+  assert.equal(resumedRun.profileConfig?.providerId, 'native-omp');
+  assert.equal(passedModel, 'omp-helper-v1');
+  assert.equal(resumedRun.executionProfile?.profileName, 'Pinned Research Helper');
+});
+
+test('provider deletion is blocked while an unfinished idle task owner references that custom Codex provider', async (t) => {
+  const { store, request } = await httpFixture(t);
+  const createdProvider = await request('POST', '/providers', {
+    name: 'Idle Owner Provider',
+    baseUrl: 'https://idle-owner.example.test/v1',
+    apiKey: 'secret-idle-owner',
+  });
+  assert.equal(createdProvider.statusCode, 200);
+  const providerId = createdProvider.json().id as string;
+
+  const project = store.createProject('Provider Continuity', '');
+  const repo = store.createRepo({
+    projectId: project.id,
+    name: 'repo',
+    path: '/provider-continuity',
+    github: 'fixture/provider-continuity',
+    defaultBranch: 'main',
+    authorized: true,
+  });
+  store.patchRepo(repo.id, { enabled: true });
+  store.saveExecutionProfiles([
+    {
+      id: 'custom-owner',
+      name: 'Custom Owner',
+      agentKind: 'codex',
+      providerId,
+      model: 'custom-model',
+      effort: 'low',
+      customModel: true,
+      capabilities: ['backend'],
+    },
+  ]);
+  const msg = store.addMessage(project.id, 'user', 'Build work', 'implement');
+  const task = store.createTask({
+    projectId: project.id,
+    repoId: repo.id,
+    sourceMessageId: msg.id,
+    title: 'Idle task using custom provider',
+    spec: 'Spec',
+    acceptance: ['Works'],
+    dependencies: [],
+    kind: 'backend',
+    complexity: 'normal',
+    priority: 0,
+  });
+  const ownerRun = store.claimNext()!;
+  store.updateTask(task.id, { worktree: '/tmp/provider-wt', stage: 'reviewing' });
+  store.bindRunThread(ownerRun, 'custom-provider-thread');
+  store.finishRun(ownerRun.id, 'completed');
+  assert.equal(store.activeRuns().length, 0);
+
+  // Switch future execution profiles away from the custom provider so only the unfinished idle task references it.
+  store.saveExecutionProfiles([
+    {
+      id: 'official-codex',
+      name: 'Official Codex',
+      agentKind: 'codex',
+      providerId: 'codex',
+      model: 'gpt-6-astra',
+      effort: 'medium',
+      capabilities: ['coordination', 'backend', 'review'],
+    },
+  ]);
+
+  const blockedDelete = await request('DELETE', `/providers/${providerId}`);
+  assert.equal(blockedDelete.statusCode, 409);
+  assert.match(blockedDelete.json().error, /未完成工作/);
+
+  // Once the task completes, the provider can be deleted cleanly.
+  store.updateTask(task.id, { stage: 'done' });
+  const allowedDelete = await request('DELETE', `/providers/${providerId}`);
+  assert.equal(allowedDelete.statusCode, 200);
+});
+
+test('legacy OMP project migration ignores Codex-only secondaryReviewProfile and unconfigured profiles fail check and runtime', async (t) => {
+  const { store, request } = await httpFixture(t);
+  const project = store.createProject('Legacy OMP', '');
+  const settings: any = {
+    ...store.settings(),
+    defaultAgent: 'omp',
+    ompProfiles: {
+      pm: { providerId: 'native-omp', model: 'omp-main', effort: 'medium' },
+      backend: { providerId: 'native-omp', model: 'omp-main', effort: 'medium' },
+      frontend: { providerId: 'native-omp', model: 'omp-main', effort: 'medium' },
+      fullstack: { providerId: 'native-omp', model: 'omp-main', effort: 'medium' },
+      complex: { providerId: 'native-omp', model: 'omp-main', effort: 'medium' },
+      review: { providerId: 'native-omp', model: 'omp-main', effort: 'medium' },
+    },
+    secondaryReviewProfile: { providerId: 'codex', model: 'gpt-5.4-codex', effort: 'high' },
+  };
+  const legacyOmpProject: any = {
+    ...project,
+    agentSelection: { mode: 'inherit' },
+    profileModes: {
+      pm: 'inherit',
+      backend: 'inherit',
+      frontend: 'inherit',
+      fullstack: 'inherit',
+      complex: 'inherit',
+      review: 'inherit',
+    },
+    secondaryReviewProfile: { providerId: 'codex', model: 'gpt-5.4-legacy-codex', effort: 'high' },
+  };
+  const migrated = migrateLegacyProjectExecutionProfiles(legacyOmpProject, settings);
+  assert.equal(migrated.executionProfileMode, 'inherit');
+  assert.equal(migrated.executionProfiles, undefined);
+
+  // Explicit OMP override project still ignores legacy Codex-only secondaryReviewProfile.
+  const migratedOverride = migrateLegacyProjectExecutionProfiles(
+    { ...legacyOmpProject, agentSelection: { mode: 'override', agent: 'omp' } },
+    settings,
+  );
+  assert.equal(migratedOverride.executionProfileMode, 'override');
+  assert.equal(
+    migratedOverride.executionProfiles?.some((p) => p.model === 'gpt-5.4-legacy-codex'),
+    false,
+    'legacy Codex secondaryReviewProfile must never be stamped with agentKind omp',
+  );
+
+  // POST /api/execution-profiles/check rejects unconfigured config-required placeholders even with customModel: true.
+  const checkUnconfigured = await request('POST', '/execution-profiles/check', {
+    name: 'Bad Placeholder',
+    agentKind: 'omp',
+    providerId: 'config-required',
+    model: 'config-required',
+    effort: 'config-required',
+    customModel: true,
+    capabilities: ['coordination'],
+  });
+  assert.equal(checkUnconfigured.statusCode, 400);
+
+  // Fresh unconfigured store running through Engine.withAgent fails with structured execution_profile_missing.
+  const freshDir = await mkdtemp(join(tmpdir(), 'phantom-fresh-seed-'));
+  const freshStore = new Store(join(freshDir, 'state.sqlite'));
+  const freshWs = new Workspaces(freshDir, freshStore);
+  const freshEngine = new Engine(freshStore, new GitHub(freshStore), freshWs, freshDir);
+  t.after(async () => {
+    await freshEngine.stop();
+    freshStore.close();
+    await rm(freshDir, { recursive: true, force: true });
+  });
+  const freshProj = freshStore.createProject('Unconfigured', '');
+  const seedRun = freshStore.run('pm', freshProj.id, 'pm');
+  await assert.rejects(
+    (freshEngine as any).withAgent(seedRun, async () => 'should not run'),
+    (err: unknown) =>
+      err instanceof Fault &&
+      err.status === 409 &&
+      err.descriptor?.code === 'execution_profile_missing',
+  );
 });

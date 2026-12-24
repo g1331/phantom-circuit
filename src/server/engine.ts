@@ -38,6 +38,9 @@ import { MessageImages } from './images.ts';
 import { pmContext } from './pm-context.ts';
 import {
   capabilityForTask,
+  executionCapabilityLabelsZh,
+  executionResponsibilityLabelsZh,
+  isUnconfiguredProfile,
   ownerCapabilitiesForTask,
 } from '../shared/execution-profiles.ts';
 import type {
@@ -552,6 +555,29 @@ export class Engine {
     });
     try {
       if (this.stopping) throw new Fault('Engine 正在停止', 409);
+      if (!this.injectedFactory && run.profileConfig && isUnconfiguredProfile(run.profileConfig)) {
+        const responsibility =
+          run.executionProfile?.responsibility ??
+          (run.role === 'pm'
+            ? 'coordination'
+            : run.role === 'review'
+              ? 'review'
+              : run.purpose === 'collaboration'
+                ? 'collaborator'
+                : 'owner');
+        const capability =
+          run.executionProfile?.requestedCapability ??
+          (run.role === 'pm' ? 'coordination' : run.role === 'review' ? 'review' : 'fullstack');
+        const scope = run.executionProfile?.scope === 'project' ? 'project' : 'global';
+        const capLabel = executionCapabilityLabelsZh[capability];
+        const respLabel = executionResponsibilityLabelsZh[responsibility];
+        const message = `当前${scope === 'project' ? '项目覆盖配置' : '全局执行配置'}中缺少满足${respLabel}目标（能力「${capLabel}」）的可用执行配置；请先新增或更新对应执行配置后再继续。`;
+        throw new Fault(message, 409, {
+          code: 'execution_profile_missing',
+          params: { responsibility, capability, capabilityLabel: capLabel, scope },
+          detail: message,
+        });
+      }
       if (run.ownerMessageId && run.agentKind === 'omp') {
         // The native fork must be the independent process's first session, with owner tools only.
       } else if (run.agentKind === 'omp' && !(c instanceof Codex)) {

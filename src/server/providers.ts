@@ -7,6 +7,7 @@ import { command, systemTool } from './process.ts';
 import {
   executionProfileToRuntimeProfile,
   isOmpSeedExecutionProfiles,
+  isUnconfiguredProfile,
   type ExecutionProfile,
   type ExecutionProfileInput,
   type ProjectExecutionProfileMode,
@@ -404,6 +405,9 @@ export class Providers {
   }
   async checkExecutionProfile(input: unknown, agents: AgentRuntime) {
     const parsed = executionProfileInputSchema.parse(input) as ExecutionProfileInput;
+    if (isUnconfiguredProfile(parsed)) {
+      throw new Fault('请先配置实际可用的服务商、模型与推理档位后再检查配置', 400);
+    }
     if (parsed.agentKind === 'codex') {
       const checked = await this.checkProfile(
         executionProfileToRuntimeProfile({ ...parsed, id: parsed.id ?? 'check' }),

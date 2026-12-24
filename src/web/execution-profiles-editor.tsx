@@ -568,8 +568,14 @@ export function ExecutionProfilesEditor({
                         <select
                           aria-label={t('execProfiles.model')}
                           required
-                          value={JSON.stringify([draft.providerId, draft.model])}
+                          value={
+                            draft.model ? JSON.stringify([draft.providerId, draft.model]) : ''
+                          }
                           onChange={(event) => {
+                            if (!event.target.value) {
+                              setDraft({ ...draft, providerId: '', model: '' });
+                              return;
+                            }
                             const [providerId, model] = JSON.parse(event.target.value) as string[];
                             const picked = ompModels.find(
                               (item) => item.id === model && (item.provider ?? '') === providerId,
@@ -584,7 +590,7 @@ export function ExecutionProfilesEditor({
                             });
                           }}
                         >
-                          <option value={JSON.stringify(['', ''])}>{t('ui.selectAModel')}</option>
+                          <option value="">{t('ui.selectAModel')}</option>
                           {draft.model && !ompSelected && (
                             <option value={JSON.stringify([draft.providerId, draft.model])}>
                               {draft.providerId} / {draft.model}

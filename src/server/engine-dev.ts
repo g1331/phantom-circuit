@@ -408,32 +408,39 @@ export async function executeCollaboration(
     if (parent.aborted) throw new Fault('负责人已经暂停', 409);
     collaborations.get(owner, assignment.id);
     const task = host.store.task(assignment.taskId);
-    const { requestedCapability, fallbackCapabilities } = inferDelegationCapabilities(
-      assignment.mode,
-      task,
-      assignment.capability,
-    );
-    const run = host.store.run('dev', task.projectId, assignment.profile, task, {
-      purpose: 'collaboration',
-      responsibility: 'collaborator',
-      requestedCapability,
-      fallbackCapabilities,
-      ...(assignment.preferredProfileId ? { preferredProfileId: assignment.preferredProfileId } : {}),
-      collaborationId: assignment.id,
-      workspacePath: assignment.worktree,
-    });
     const previous = assignment.runId ? host.store.get('run', assignment.runId) : undefined;
-    if (previous?.threadId) {
-      Object.assign(run, {
-        resumeThreadId: previous.threadId,
-        profileConfig: previous.profileConfig,
-        executionProfile: previous.executionProfile ?? run.executionProfile,
-        agentKind: previous.agentKind,
-        provider: previous.provider,
-        model: previous.model,
-        modelIdentity: previous.modelIdentity,
+    const canResumePrevious =
+      !!previous?.threadId &&
+      previous.taskId === task.id &&
+      previous.purpose === 'collaboration' &&
+      !!previous.agentKind &&
+      !!previous.profileConfig?.model &&
+      !!previous.profileConfig.providerId &&
+      !!previous.profileConfig.effort &&
+      (previous.agentKind !== 'codex' || !!previous.provider);
+    let run: Run;
+    if (canResumePrevious) {
+      run = host.store.resumeCollaborationRun(task, previous, {
+        collaborationId: assignment.id,
+        workspacePath: assignment.worktree,
       });
-      host.store.put('run', run.id, run);
+    } else {
+      const { requestedCapability, fallbackCapabilities } = inferDelegationCapabilities(
+        assignment.mode,
+        task,
+        assignment.capability,
+      );
+      run = host.store.run('dev', task.projectId, assignment.profile, task, {
+        purpose: 'collaboration',
+        responsibility: 'collaborator',
+        requestedCapability,
+        fallbackCapabilities,
+        ...(assignment.preferredProfileId
+          ? { preferredProfileId: assignment.preferredProfileId }
+          : {}),
+        collaborationId: assignment.id,
+        workspacePath: assignment.worktree,
+      });
     }
     collaborations.update(assignment.id, {
       status: 'running',

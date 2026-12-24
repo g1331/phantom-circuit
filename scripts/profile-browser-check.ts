@@ -1,4 +1,4 @@
-import { settingsPage } from './browser-preferences.ts';
+import { choosePreference, settingsPage } from './browser-preferences.ts';
 import assert from 'node:assert/strict';
 import type { Page } from 'playwright';
 import type { Store } from '../src/server/store.ts';
@@ -378,6 +378,33 @@ export async function checkProfiles(page: Page, store: Store, artifacts: string)
         path: resolve(artifacts, `m2-work-delegation-${width}.png`),
       });
     }
+
+    // Verify English Task summary + delegation metadata & rationales contain zero Han characters.
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await choosePreference(page, 'language', 'en');
+    await facts.getByText('Work owner', { exact: true }).waitFor();
+    const enFactsText = await facts.innerText();
+    assert.equal(
+      /\p{Script=Han}/u.test(enFactsText),
+      false,
+      `English task facts leaked Han: ${enFactsText}`,
+    );
+    const enCollab = taskPage.getByRole('region', {
+      name: 'Contributions and follow-ups',
+      exact: true,
+    });
+    await enCollab.locator('.contribution-rationale').waitFor();
+    const enCollabMeta = await enCollab
+      .locator('.contribution-row .muted')
+      .evaluateAll((els) => els.map((el) => el.textContent ?? '').join('\n'));
+    assert.equal(
+      /\p{Script=Han}/u.test(enCollabMeta),
+      false,
+      `English collaboration metadata/rationale leaked Han: ${enCollabMeta}`,
+    );
+    assert.match(enCollabMeta, /Temporary collaborator/);
+    assert.match(enCollabMeta, /Execution profile: Research Scout/);
+    await choosePreference(page, 'language', 'zh-CN');
     await page.setViewportSize({ width: 1440, height: 1000 });
   } finally {
     page.off('request', trackCheck);

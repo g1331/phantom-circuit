@@ -577,6 +577,38 @@ export function assertProviderUnused(ctx: StoreContext, providerId: string) {
   for (const run of ctx.activeRuns())
     if (run.agentKind === 'codex' && run.profileConfig?.providerId === providerId)
       references.push(`进行中的 Run ${run.id} / ${run.role}`);
+  for (const task of ctx.list('task')) {
+    if (task.stage === 'done' || task.stage === 'cancelled') continue;
+    const ownerRun = task.ownerRunId ? ctx.get('run', task.ownerRunId) : undefined;
+    if (
+      ownerRun?.agentKind === 'codex' &&
+      (ownerRun.profileConfig?.providerId ?? ownerRun.provider?.id) === providerId
+    ) {
+      references.push(`未完成工作 ${task.title} (${task.id}) / 负责人绑定`);
+      continue;
+    }
+    if (
+      !ownerRun &&
+      task.devThreadId &&
+      task.devThreadAgentKind === 'codex' &&
+      (task.devThreadProviderId ?? task.devThreadProfile?.providerId) === providerId
+    ) {
+      references.push(`未完成工作 ${task.title} (${task.id}) / 负责人会话`);
+    }
+  }
+  for (const collab of ctx.list('collaboration')) {
+    if (collab.status === 'completed' || collab.status === 'cancelled') continue;
+    const task = ctx.get('task', collab.taskId);
+    if (!task || task.stage === 'done' || task.stage === 'cancelled') continue;
+    const run = collab.runId ? ctx.get('run', collab.runId) : undefined;
+    if (
+      run?.threadId &&
+      run.agentKind === 'codex' &&
+      (run.profileConfig?.providerId ?? run.provider?.id) === providerId
+    ) {
+      references.push(`未完成协作 ${collab.id} / ${task.title}`);
+    }
+  }
   if (references.length) throw new Fault(`Provider 仍被引用：${references.join('；')}`, 409);
 }
 
