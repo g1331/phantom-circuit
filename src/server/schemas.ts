@@ -2,12 +2,78 @@ import { executionCapabilities } from '../shared/execution-profiles.ts';
 import { harnessDrivers } from '../shared/harnesses.ts';
 import { priorityLevels } from '../shared/priority.ts';
 import {
-  dockerSandboxConfigSchema,
-  sandboxModeSchema,
-  sandboxPolicySchema,
+  dockerNetworkModes,
+  ENV_KEY_PATTERN,
+  isForbiddenSandboxEnvKey,
+  isValidCpuLimit,
+  isValidDockerImage,
+  isValidMemoryLimit,
+  sandboxModes,
 } from '../shared/sandbox.ts';
 import { z } from 'zod';
-export { dockerSandboxConfigSchema, sandboxModeSchema, sandboxPolicySchema };
+export const sandboxModeSchema = z.enum(sandboxModes);
+export const dockerSandboxConfigSchema = z
+  .object({
+    image: z
+      .string()
+      .trim()
+      .min(1, 'Docker image is required')
+      .max(256)
+      .refine(isValidDockerImage, 'Invalid Docker image name'),
+    network: z.enum(dockerNetworkModes),
+    memoryLimit: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32)
+      .refine(isValidMemoryLimit, 'Invalid memoryLimit format (expected e.g. 512m, 2g)')
+      .optional(),
+    cpuLimit: z
+      .string()
+      .trim()
+      .min(1)
+      .max(16)
+      .refine(isValidCpuLimit, 'Invalid cpuLimit format (expected positive decimal e.g. 0.5, 2)')
+      .optional(),
+    readOnlyRoot: z.boolean().optional(),
+    extraEnvKeys: z
+      .array(
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(128)
+          .regex(ENV_KEY_PATTERN, 'Invalid environment variable name')
+          .superRefine((key, ctx) => {
+            if (isForbiddenSandboxEnvKey(key)) {
+              ctx.addIssue({
+                code: 'custom',
+                message: `Forbidden secret or unsafe environment key: ${key}`,
+              });
+            }
+          }),
+      )
+      .max(32)
+      .transform((keys) => [...new Set(keys)])
+      .optional(),
+  })
+  .strict();
+export const sandboxPolicySchema = z
+  .object({
+    mode: sandboxModeSchema,
+    requireForAuto: z.boolean().optional(),
+    docker: dockerSandboxConfigSchema.optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.mode === 'docker' && !value.docker) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['docker'],
+        message: 'Docker sandbox configuration is required when mode is "docker"',
+      });
+    }
+  });
 export const agentKindSchema = z.enum(harnessDrivers);
 const noControlChars = (label: string) =>
   z

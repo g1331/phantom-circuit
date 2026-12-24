@@ -2,16 +2,15 @@ import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import {
-  dockerSandboxConfigSchema,
   effectiveSandboxPolicy,
   isForbiddenSandboxEnvKey,
-  sandboxPolicySchema,
   type DockerSandboxConfig,
   type SandboxBackendProbe,
   type SandboxMode,
   type SandboxPolicy,
   type SandboxProbeReport,
 } from '../shared/sandbox.ts';
+import { dockerSandboxConfigSchema, sandboxPolicySchema } from './schemas.ts';
 import type { Repo } from '../shared/types.ts';
 import { command, shellCommand } from './process.ts';
 import { bounded, redact } from './redaction.ts';

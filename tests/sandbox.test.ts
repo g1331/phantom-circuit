@@ -5,13 +5,12 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DEFAULT_SANDBOX_POLICY,
-  dockerSandboxConfigSchema,
   effectiveSandboxPolicy,
   isForbiddenSandboxEnvKey,
-  sandboxPolicySchema,
   type SandboxPolicy,
   type SandboxProbeReport,
 } from '../src/shared/sandbox.ts';
+import { dockerSandboxConfigSchema, sandboxPolicySchema } from '../src/server/schemas.ts';
 import {
   assertSandboxForExecution,
   buildDockerRunArgs,

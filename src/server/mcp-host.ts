@@ -400,30 +400,51 @@ export class McpHostServer {
     } catch (error) {
       const tooLarge = (error as { code?: string }).code === 'PAYLOAD_TOO_LARGE';
       if (tooLarge) {
-        res.setHeader('Connection', 'close');
-        let drained = 0;
-        const drainCap = 16 * 1024 * 1024;
-        const onDrain = (chunk: Buffer) => {
-          drained += chunk.byteLength;
-          if (drained > drainCap) {
-            req.off('data', onDrain);
-            req.destroy();
+        // Drain unread bytes briefly before closing so Windows/Winsock clients receive 413 cleanly
+        // instead of TCP RST (ECONNRESET) while still flushing an oversized request body.
+        await new Promise<void>((resolve) => {
+          if (req.complete || req.readableEnded) {
+            resolve();
+            return;
           }
-        };
-        req.on('data', onDrain);
-        req.resume();
-        req.socket?.setTimeout(2_000, () => req.destroy());
+          let drained = 0;
+          const drainCap = 8 * 1024 * 1024;
+          const finish = () => {
+            clearTimeout(timer);
+            req.off('data', onDrain);
+            req.off('end', finish);
+            req.off('error', finish);
+            req.off('close', finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, 500);
+          const onDrain = (chunk: Buffer) => {
+            drained += chunk.byteLength;
+            if (drained > drainCap) {
+              req.destroy();
+              finish();
+            }
+          };
+          req.on('data', onDrain);
+          req.once('end', finish);
+          req.once('error', finish);
+          req.once('close', finish);
+          req.resume();
+        });
+        res.setHeader('Connection', 'close');
       }
-      this.sendJson(res, tooLarge ? 413 : 400, {
-        jsonrpc: '2.0',
-        id: null,
-        error: {
-          code: tooLarge ? -32000 : -32700,
-          message: tooLarge
-            ? 'Request payload exceeds 2 MiB limit'
-            : 'Failed to read request body',
-        },
-      });
+      if (!res.destroyed && !res.writableEnded) {
+        this.sendJson(res, tooLarge ? 413 : 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: tooLarge ? -32000 : -32700,
+            message: tooLarge
+              ? 'Request payload exceeds 2 MiB limit'
+              : 'Failed to read request body',
+          },
+        });
+      }
       return;
     }
     let parsed: unknown;
