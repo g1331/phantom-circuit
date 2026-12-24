@@ -528,21 +528,24 @@ function App() {
           </div>
         ) : (
           <>
-            {['home', 'input', 'task', 'records', 'sources'].includes(page) && (
+            {['home', 'input', 'task', 'records', 'sources', 'control-plane'].includes(page) && (
               <Workbench
                 key={project.id}
                 state={state}
                 project={project}
                 inputId={route.inputId}
                 view={
-                  page === 'sources'
-                    ? 'sources'
-                    : page === 'records' || route.view === 'records'
-                      ? 'records'
-                      : 'canvas'
+                  page === 'control-plane'
+                    ? 'control-plane'
+                    : page === 'sources'
+                      ? 'sources'
+                      : page === 'records' || route.view === 'records'
+                        ? 'records'
+                        : 'canvas'
                 }
                 query={workQuery}
                 onQuery={setWorkQuery}
+                reload={reload}
                 detail={
                   page === 'task' && route.taskId ? (
                     <TaskPage
@@ -828,6 +831,7 @@ function App() {
                     project={project}
                     settings={state.settings}
                     agent={projectAgent}
+                    harnessId={coordinationSelection?.harnessId}
                     profile={pmProfile}
                     onSave={reload}
                   />
@@ -882,6 +886,7 @@ function App() {
         >
           <DeferredSettings
             showProviders={modal === 'settings'}
+            harnesses={state.harnesses ?? []}
             key={`${modal}-${project?.id}`}
             initial={state.settings}
             providers={state.providers}

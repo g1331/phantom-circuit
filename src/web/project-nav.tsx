@@ -1,9 +1,10 @@
-import { History, Layers, MessageSquare, Settings2, Workflow } from 'lucide-react';
+import { History, Layers, MessageSquare, Settings2, ShieldCheck, Workflow } from 'lucide-react';
 import { useLocale } from './locale/provider.tsx';
 import { routeHref, type Page, type Route } from './route.ts';
 
 const items = [
   { page: 'home', icon: Workflow, label: 'flow.title' },
+  { page: 'control-plane', icon: ShieldCheck, label: 'controlPlane.nav' },
   { page: 'records', icon: History, label: 'flow.records' },
   { page: 'sources', icon: Layers, label: 'flow.sources' },
   { page: 'project', icon: Settings2, label: 'flow.settingsTitle' },
@@ -47,7 +48,11 @@ export function ProjectNav({
           >
             <Icon size={16} aria-hidden="true" />
             <span className="page-link-label">
-              {variant === 'bar' && page === 'conversation' ? t('nav.conversationShort') : label}
+              {variant === 'bar' && page === 'conversation'
+                ? t('nav.conversationShort')
+                : variant === 'bar' && page === 'control-plane'
+                  ? t('controlPlane.navShort')
+                  : label}
             </span>
             {badge > 0 && <span className="page-badge attention">{number(badge)}</span>}
           </a>

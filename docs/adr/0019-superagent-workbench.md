@@ -1,10 +1,14 @@
 # An event-driven development team with a visual workbench
 
-Status: M1, M2 (including manageable execution profiles and dynamic hiring), and full M3
+Status: M1, M2 (including manageable execution profiles and dynamic hiring), full M3
 (versioned maintenance rules, observation, automatic Issue maintenance, and default-branch CI
-auto-repair) are implemented and accepted through the host checks, independent reviews, and
-isolated live GitHub acceptance evidence below. M4 remains planned. Existing installations require
-an explicit update; source integration does not change a running service.
+auto-repair), and M4 (scoped Host MCP server, native `ClaudeCodeBackend`, vendor-agnostic
+`AcpBackend`, BYOS multi-harness management, control-plane convergence, and pluggable Docker
+sandbox—see ADR 0020) are implemented and verified through host checks, contract tests, and
+browser suites. Live read-only capability probes cover OMP, Codex, Claude Code, ACP, and Docker
+sandbox availability; an end-to-end live GitHub PR delivery run via Claude Code remains optional
+and pending a user-authorized live run. Existing installations require an explicit update; source
+integration does not change a running service.
 
 The user wants Phantom Circuit to adopt the organizing principles of
 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4),
@@ -549,6 +553,34 @@ needed without waiting for MCP or forcing existing adapters through a new transp
 Tool capabilities bind the current role, Run, Task, repository, and authority. Settings changes
 apply to future bindings. Existing work keeps its recorded backend/profile until an explicit
 handoff fences the old owner. Missing history and unsupported capabilities fail explicitly.
+
+#### Implemented M4 foundation (see ADR 0020)
+
+- **Scoped Host MCP (`McpHostServer` + `scripts/mcp-stdio-bridge.mjs`)**: Loopback-only
+  (`127.0.0.1:0`) Streamable HTTP MCP server with Host/Origin validation, per-Run ephemeral
+  256-bit bearer tokens, role/Run tool allow-lists, pre-call `verifyScope()` fencing on
+  reassignment/pause/revocation, immediate revocation on Run completion/abort, and a
+  zero-dependency stdio bridge for stdio-only clients.
+- **Native `ClaudeCodeBackend` & vendor-agnostic `AcpBackend`**: `ClaudeCodeBackend` runs the
+  local `claude` CLI (`-p --output-format stream-json --verbose`) with native subscription login
+  (`CLAUDE_CONFIG_DIR` isolation, zero credential copying), saved session resume/fork
+  (`--session-id` / `--resume` / `--fork-session`), `--strict-mcp-config`, and read-only vs.
+  writable tool confinement. `AcpBackend` speaks ACP JSON-RPC 2.0 over stdio (for example
+  `opencode acp`) with canonical workspace path/symlink confinement and explicit permission checks.
+- **BYOS Harnesses, cross-harness execution profiles & control-plane workbench**: Users manage
+  multiple `HarnessInstance`s across `claude`, `codex`, `omp`, and `acp` with per-instance
+  `configDir` and read-only probes (`POST /api/harnesses/:id/probe`), bind any enabled harness
+  instance in execution profiles (`POST /api/harnesses/:id/models`), configure per-repository
+  `worktree` / `docker` sandbox policies (`GET /api/sandbox/probe`, `PUT /api/repos/:id/sandbox`),
+  and audit all channels in the unified **Control plane** view (`GET /api/projects/:id/control-plane`).
+- **Verification status**: Shared driver contract tests (`tests/harness-contract.test.ts`),
+  scoped MCP server tests (`tests/mcp-host.test.ts`), Claude/ACP backend unit suites
+  (`tests/claude-backend.test.ts`, `tests/acp-backend.test.ts`), control-plane and sandbox suites
+  (`tests/control-plane.test.ts`, `tests/sandbox.test.ts`), live read-only capability probes
+  (`npm run doctor -- --probe` / `/api/harnesses/:id/probe`), and bilingual 1280 px / 390 px
+  Playwright browser checks are passing. Live full GitHub PR delivery via Claude Code (acceptance
+  item 1 below) remains optional and pending an explicit user-authorized live run against a
+  connected test repository.
 
 Acceptance:
 

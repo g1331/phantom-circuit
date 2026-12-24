@@ -33,6 +33,7 @@ import { checkReviewClarification } from './review-clarification-browser-check.t
 import { checkReconnect } from './browser-reconnect.ts';
 import { checkHistory } from './browser-history.ts';
 import { checkIntakeWorkbench } from './browser-intake.ts';
+import { checkControlPlaneUI } from './control-plane-browser-check.ts';
 import {
   backToWork,
   clickInSidebar,
@@ -1420,6 +1421,7 @@ try {
           () => checkTeamInstructions(browser),
           () => checkRepoConventions(browser),
           () => checkReconnect(browser),
+          () => checkControlPlaneUI(browser),
           async () => checkPMSteering(browser, pmSteerArtifacts, await freePort()),
         ],
         4,

@@ -1,10 +1,16 @@
 import { useState } from 'react';
+import {
+  harnessDriverLabels,
+  harnessDrivers,
+  type HarnessInstance,
+} from '../shared/harnesses.ts';
 import type { AgentKind, Project } from '../shared/types.ts';
 import { api } from './api.ts';
+import { HarnessesEditor } from './harnesses-editor.tsx';
 import { useLocale } from './locale/provider.tsx';
 
 export type RuntimeConfig = Pick<Project, 'recoveryPolicy'>;
-export const agentName = (agent: AgentKind) => (agent === 'omp' ? 'OMP' : 'Codex');
+export const agentName = (agent: AgentKind) => harnessDriverLabels[agent] ?? agent;
 
 /** Runtime recovery policy and backend capability probe. */
 export function AgentFields({
@@ -49,8 +55,11 @@ export function AgentFields({
             value={agent}
             onChange={(event) => setAgent(event.target.value as AgentKind)}
           >
-            <option value="omp">OMP</option>
-            <option value="codex">Codex</option>
+            {harnessDrivers.map((driver) => (
+              <option key={driver} value={driver}>
+                {harnessDriverLabels[driver]}
+              </option>
+            ))}
           </select>
         </label>
       </div>
@@ -87,4 +96,17 @@ export function AgentFields({
       )}
     </section>
   );
+}
+
+/** BYOS Multi-Harness management section rendered inside Runtime Settings. */
+export function HarnessesSection({
+  harnesses,
+  busy = false,
+  reload,
+}: {
+  harnesses: HarnessInstance[];
+  busy?: boolean;
+  reload: () => Promise<void>;
+}) {
+  return <HarnessesEditor harnesses={harnesses} busy={busy} reload={reload} />;
 }

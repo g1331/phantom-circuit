@@ -11,6 +11,7 @@ test('every page round-trips through its hash, and unknown hashes fall back to h
     { page: 'input', projectId: 'p1', inputId: 'input/1', view: 'records' },
     { page: 'records', projectId: 'p1' },
     { page: 'sources', projectId: 'p1' },
+    { page: 'control-plane', projectId: 'p1' },
     { page: 'brief', projectId: 'p1' },
     { page: 'work', projectId: 'p1' },
     { page: 'task', projectId: 'p1', taskId: 't/1' },

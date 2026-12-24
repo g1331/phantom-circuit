@@ -792,3 +792,85 @@
 .provider-detail > .settings-hint {
   margin: 0 0 20px;
 }
+
+/* BYOS Multi-Harness management & Cross-Harness execution profile fields */
+.settings-team-fields {
+  display: grid;
+  gap: 0;
+  min-width: 0;
+}
+.settings-team-fields > .settings-block:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.exec-harness-field {
+  margin-bottom: 12px;
+}
+.exec-harness-field label,
+.exec-harness-field select {
+  width: 100%;
+  min-width: 0;
+}
+.exec-harness-badge {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.harnesses-manager {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.harness-form label,
+.harness-form input,
+.harness-form select {
+  min-width: 0;
+  max-width: 100%;
+}
+.harness-form .exec-form-grid {
+  margin-bottom: 10px;
+}
+.harness-card {
+  display: grid;
+  gap: 8px;
+}
+.harness-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.harness-meta code {
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.harness-probe-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.harness-probe-error {
+  flex-basis: 100%;
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+.harness-probe-caps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-basis: 100%;
+  margin-top: 4px;
+}
+@media (max-width: 660px) {
+  .harness-card .exec-profile-actions {
+    flex-wrap: wrap;
+  }
+}

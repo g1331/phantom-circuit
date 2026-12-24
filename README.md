@@ -6,7 +6,7 @@ A self-hosted AI engineering team for Windows and Linux. Discuss requirements wi
 
 For an independently installed Linux background service, follow [Run Phantom Circuit as a Linux service](docs/linux-service.md). The development checkout and installed runtime have separate lifetimes.
 
-Requirements: Node.js 24+, Git, GitHub CLI (`gh auth login`), and an authenticated Oh My Pi (`omp`) or Codex CLI installation. Windows also requires PowerShell 7+ (`pwsh.exe` on PATH). The adapters have been exercised with OMP 18.1.19 and Codex app-server; run the capability probes for your installed versions. Target repositories must already have a local checkout whose `origin` matches GitHub. Configured install/build/test commands use PowerShell 7 on Windows and a POSIX shell on Linux.
+Requirements: Node.js 24+, Git, GitHub CLI (`gh auth login`), and at least one authenticated local agent harness: Oh My Pi (`omp`), Codex CLI, Claude Code CLI (`claude`), or an ACP-compatible agent (for example `opencode acp`). Optional container isolation uses Docker Engine. Windows also requires PowerShell 7+ (`pwsh.exe` on PATH). The adapters have been exercised with OMP 18.1.19, Codex app-server, Claude Code CLI, and ACP stdio agents; run the capability probes for your installed versions. Target repositories must already have a local checkout whose `origin` matches GitHub. Configured install/build/test commands use PowerShell 7 on Windows and a POSIX shell on Linux (or `/bin/sh` inside Docker containers when container sandboxing is enabled).
 
 ```powershell
 npm ci
@@ -60,6 +60,29 @@ Under **Workbench → Sources**, each authorized repository can define named, ve
 - **Auto (Issues)** evaluates matching open, unassigned, human-authored Issues against the rule's written permitted scope through the existing coordinator and M2 owner lifecycle. Out-of-scope Issues record a local no-action judgment with zero unsolicited GitHub comments. In-scope Issues create at most one Task bound to the original Issue (preserving its authored body without creating a duplicate Issue), run validation, independent review, and fixed-revision host merge, and post one confirmed result reply back to the original Issue.
 - **Auto (default-branch CI)** monitors the newest GitHub Actions run per workflow on GitHub's default branch, excluding fork/PR events, stale failures whose commit is behind the default-branch tip, bound-PR CI (which continues routing to M2 owner follow-ups), and runs triggered by the host's own merged commits. Eligible failures include bounded failed-job details and create at most one active repair Task per workflow/branch. By default the host publishes a tracking Issue containing the CI run URL, checked commit SHA, rule version, and permitted repair scope; repositories with an adopted PR #116 no-Issue agreement keep requirements and CI provenance in the PR body. Before host merge, the host re-verifies that the default-branch workflow has not already turned green or moved to an unrelated fix, and on delivery posts one confirmed, reconcilable result reply on the tracking Issue or delivery PR. Out-of-scope `no_action` judgments stay local with zero GitHub writes.
 - **Rule changes, pauses & uncertain replies**: Editing a rule appends an immutable version and invalidates in-flight assessments; downgrading to `observe`/`off` or narrowing selector/age/scope halts continuation and pending external writes without erasing history or lifting a team pause or individual user Task pause. Uncertain reply writes use the Operation ledger and expose **Reconcile reply** before retrying. Explicit admitted Issue requests and Web requests remain available in every mode.
+
+### Multi-harness BYOS management & cross-harness profiles
+
+Open **Runtime settings → Team and runs** to manage **Agent Harnesses (BYOS)** across `Claude Code`, `Codex`, `OMP`, and `ACP` (such as `opencode acp`). Built-in default instances reuse your existing local CLI sign-in without copying credentials into Phantom Circuit. Add custom instances with a separate **Config directory** (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OMP_CODING_AGENT_DIR`, or `ACP_CONFIG_DIR`) to isolate multiple accounts, or specify a custom **CLI binary path** and **CLI arguments** for ACP agents.
+
+Use **Probe** (`POST /api/harnesses/:id/probe`) for a read-only check of CLI version, authentication status, capabilities, and discovered models. Under **Execution profiles**, each profile can bind any enabled **Harness instance**, fetch models directly from that harness (or from a custom Codex Provider), or enter a custom model ID for Claude Code and ACP. Deleting a harness that is still referenced by an execution profile, active Run, or unfinished work is blocked with HTTP 409.
+
+### Repository execution sandbox policy
+
+Open **Settings → Repositories and delivery** to configure each repository's **Execution sandbox** (`PUT /api/repos/:id/sandbox`):
+
+- **Worktree (local)**: Default host Git worktree execution with zero container overhead.
+- **Docker container (isolated)**: Runs commands inside a hardened container (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, single task worktree mounted at `/workspace`) with configurable image, network (`none` or `bridge`), optional memory/CPU limits, and optional read-only root filesystem.
+- **Require container sandbox for Auto maintenance**: Fail-closed gate that refuses to run proactive `auto` maintenance on host worktrees and never falls back silently when Docker is unavailable. Live Docker availability from `GET /api/sandbox/probe` is shown truthfully alongside the policy without blocking edits.
+
+### Control plane audit and decisions view
+
+Choose **Control plane** in the project navigation (`#/p/:projectId/control-plane`) to inspect the unified project snapshot (`GET /api/projects/:id/control-plane`) while keeping Chat compact and secondary:
+
+- **Summary bar**: Attention count, active work, uncertain replies, active maintenance rules, delivered count, and team **Admission paused** state.
+- **Attention and decisions**: Open clarifications, uncertain outbound replies with one-click **Reconcile reply**, actionable Incidents, and paused or sandbox-blocked work.
+- **Ingress and policy timeline**: Filterable by channel (`Web`, `Issue command`, `PR/Issue follow-up`, `Maintenance Issue`, `Maintenance CI`) and verdict (`Accepted`, `No action`, `Refused`, `Held`, `Pending`, `Unavailable`) with policy basis, linked work, and reply status.
+- **Unified outbound replies & recent receipts**: All M1/M2/M3 replies in one list plus delivered receipts showing fixed revisions, verification/review summaries, PR/Issue links, and delegation mode (`Host collaborations` vs. `Harness native`).
 
 ### Develop and debug
 
@@ -173,4 +196,4 @@ Tests use real temporary Git repositories, commits, worktrees and test commands,
 
 ## MVP boundaries
 
-Single user, loopback-only local service, trusted repositories, Windows and Linux execution. Worktrees and prompts do not provide container-level protection against hostile repository code. OMP and Codex are supported; cloud workers, multi-user access and automatic production deployment are outside this implementation. Arbitrary project stacks need valid commands; unsupported model/permission states are surfaced explicitly.
+Single user, loopback-only local service, trusted repositories, Windows and Linux execution. Default Git worktrees do not provide container-level isolation against hostile repository code; enable per-repository **Docker container** sandboxing (and **Require container sandbox for Auto maintenance**) when container-level command isolation is required. OMP, Codex, Claude Code, and ACP harnesses are supported; cloud workers, multi-user access and automatic production deployment are outside this implementation. Arbitrary project stacks need valid commands; unsupported model/permission states are surfaced explicitly.

@@ -4,6 +4,7 @@ import type { Project, Snapshot } from '../shared/types.ts';
 import { DeferredSettings } from './deferred-panels.tsx';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
+import { RepoSandboxSettings } from './repo-sandbox-editor.tsx';
 import { routeHref } from './route.ts';
 
 export function WorkspaceSettings({
@@ -70,6 +71,7 @@ export function WorkspaceSettings({
             <DeferredSettings
               key={`${project.id}:${scope}`}
               showProviders={!projectOnly}
+              harnesses={state.harnesses ?? []}
               initial={state.settings}
               providers={state.providers}
               project={projectOnly ? project : undefined}
@@ -95,7 +97,16 @@ export function WorkspaceSettings({
           </>
         )}
         {section === 'instructions' && instructions}
-        {section === 'repos' && repositories}
+        {section === 'repos' && (
+          <>
+            {repositories}
+            <RepoSandboxSettings
+              repos={state.repos.filter((repo) => repo.projectId === project.id)}
+              busy={busy}
+              reload={reload}
+            />
+          </>
+        )}
         {section === 'docs' && documents}
         {section === 'runs' && runs}
       </section>

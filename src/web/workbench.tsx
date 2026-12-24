@@ -11,6 +11,7 @@ import { ReceivingSettings } from './workbench-receiving.tsx';
 import { WorkbenchSources } from './workbench-sources.tsx';
 import { WorkbenchRecords } from './workbench-records.tsx';
 import { SourcePage } from './workbench-source-page.tsx';
+import { ControlPlanePanel } from './control-plane-panel.tsx';
 
 const filters = ['active', 'inputs', 'delivered', 'all'] as const;
 
@@ -21,14 +22,16 @@ export function Workbench({
   view = 'canvas',
   query,
   onQuery,
+  reload,
   detail,
 }: {
   state: Snapshot;
   project: Project;
   inputId?: string;
-  view?: 'canvas' | 'records' | 'sources';
+  view?: 'canvas' | 'records' | 'sources' | 'control-plane';
   query: string;
   onQuery: (query: string) => void;
+  reload?: () => Promise<void>;
   detail?: ReactNode;
 }) {
   const { t, host } = useLocale();
@@ -126,6 +129,14 @@ export function Workbench({
           syncing={syncing}
           onSync={sync}
           onSaved={workflow.refresh}
+        />
+      )}
+      {view === 'control-plane' && (
+        <ControlPlanePanel
+          projectId={project.id}
+          eventId={state.events[0]?.id}
+          admissionPaused={Boolean(project.admissionPaused)}
+          reload={reload ?? workflow.refresh}
         />
       )}
       {detail && <section className="workbench-inspector">{detail}</section>}

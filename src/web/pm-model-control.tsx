@@ -8,6 +8,7 @@ import {
   selectExecutionProfile,
   type ExecutionProfile,
 } from '../shared/execution-profiles.ts';
+import { defaultHarnessIdForDriver } from '../shared/harnesses.ts';
 import { api } from './api.ts';
 import { ErrorText } from './error-text.tsx';
 import { useLocale } from './locale/provider.tsx';
@@ -19,12 +20,14 @@ export function PMModelControl({
   project,
   settings,
   agent,
+  harnessId,
   profile,
   onSave,
 }: {
   project: Project;
   settings: Settings;
   agent: AgentKind;
+  harnessId?: string;
   profile?: Profile;
   onSave: () => Promise<void>;
 }) {
@@ -59,11 +62,24 @@ export function PMModelControl({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error>();
   const [revision, setRevision] = useState(0);
-  const providerId = profile?.providerId ?? (agent === 'codex' ? 'codex' : '');
+  const providerId =
+    profile?.providerId ?? (agent === 'codex' ? 'codex' : agent === 'omp' ? '' : agent);
   const catalog = useRef<{ key: string; revision: number; at: number }>(undefined);
   useEffect(() => {
     if (!open) return;
-    const key = agent === 'omp' ? 'omp' : `codex:${providerId}`;
+    const isCustomHarness = Boolean(
+      harnessId &&
+        (agent === 'claude' ||
+          agent === 'acp' ||
+          harnessId !== defaultHarnessIdForDriver(agent)),
+    );
+    const useHarnessModels =
+      isCustomHarness && (agent !== 'codex' || providerId === 'codex');
+    const key = useHarnessModels
+      ? `harness:${harnessId}:${providerId}`
+      : agent === 'codex'
+        ? `codex:${providerId}`
+        : agent;
     if (
       catalog.current?.key === key &&
       catalog.current.revision === revision &&
@@ -76,9 +92,25 @@ export function PMModelControl({
     setLoading(true);
     setError(undefined);
     const load = async () => {
-      if (agent === 'omp') {
+      if (useHarnessModels && harnessId) {
+        const result = await api<{
+          models?: Model[];
+          available?: boolean;
+          ok?: boolean;
+          error?: string;
+        }>(
+          `/harnesses/${encodeURIComponent(harnessId)}/models`,
+          agent === 'codex' ? { providerId } : {},
+          'POST',
+          controller.signal,
+        );
+        if (!(result.available ?? result.ok))
+          throw new Error(result.error ?? t('runtime.unavailable'));
+        return result.models ?? [];
+      }
+      if (agent !== 'codex') {
         const result = await api<{ models: Model[]; available: boolean; error?: string }>(
-          '/agents/omp/models',
+          `/agents/${agent}/models`,
           undefined,
           'GET',
           controller.signal,
@@ -114,10 +146,15 @@ export function PMModelControl({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [open, agent, providerId, revision, t]);
+  }, [open, agent, harnessId, providerId, revision, t]);
 
-  const key = (model: Model) =>
-    JSON.stringify([agent === 'omp' ? (model.provider ?? '') : providerId, model.id]);
+  const modelProvider = (model: Model) =>
+    agent === 'omp'
+      ? (model.provider ?? '')
+      : agent === 'codex'
+        ? providerId
+        : (model.provider ?? (providerId || agent));
+  const key = (model: Model) => JSON.stringify([modelProvider(model), model.id]);
   const value = JSON.stringify([providerId, profile?.model ?? '']);
   const selected = models.find((model) => key(model) === value);
   const efforts = selected?.reasoningEfforts;
@@ -149,6 +186,9 @@ export function PMModelControl({
                 ? {
                     ...item,
                     agentKind: agent,
+                    ...(harnessId ?? item.harnessId
+                      ? { harnessId: harnessId ?? item.harnessId }
+                      : {}),
                     providerId: next.providerId,
                     model: next.model,
                     effort: next.effort,
@@ -162,6 +202,9 @@ export function PMModelControl({
             id: `coord-${project.id.slice(0, 8)}-${Date.now().toString(36)}`,
             name: next.model,
             agentKind: agent,
+            ...(harnessId ?? target.harnessId
+              ? { harnessId: harnessId ?? target.harnessId }
+              : {}),
             providerId: next.providerId,
             model: next.model,
             effort: next.effort,
@@ -180,6 +223,7 @@ export function PMModelControl({
             id: `coord-${project.id.slice(0, 8)}-${Date.now().toString(36)}`,
             name: next.model,
             agentKind: agent,
+            ...(harnessId ? { harnessId } : {}),
             providerId: next.providerId,
             model: next.model,
             effort: next.effort,
@@ -256,9 +300,7 @@ export function PMModelControl({
     const index = rows.indexOf(document.activeElement as HTMLButtonElement);
     rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]?.focus();
   }
-  const groups = [
-    ...new Set(models.map((model) => (agent === 'omp' ? (model.provider ?? '') : providerId))),
-  ];
+  const groups = [...new Set(models.map(modelProvider))];
   return (
     <>
       <button
@@ -349,7 +391,7 @@ export function PMModelControl({
                         {models
                           .filter(
                             (model) =>
-                              (agent === 'omp' ? (model.provider ?? '') : providerId) === group &&
+                              modelProvider(model) === group &&
                               model.id.toLowerCase().includes(query.toLowerCase()),
                           )
                           .map((model) => (
@@ -365,7 +407,7 @@ export function PMModelControl({
                                   ...profile,
                                   customModel: false,
                                   model: model.id,
-                                  providerId: agent === 'omp' ? (model.provider ?? '') : providerId,
+                                  providerId: modelProvider(model) || agent,
                                   effort: model.reasoningEfforts?.includes(profile.effort)
                                     ? profile.effort
                                     : (model.reasoningEfforts?.[0] ?? profile.effort),

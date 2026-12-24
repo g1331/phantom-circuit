@@ -55,8 +55,11 @@ _Avoid_: Code review
 **Provider**: An authenticated model upstream available to Phantom Circuit, either through the existing Codex login or a saved custom connection.
 _Avoid_: Model, profile
 
-**Execution profile**: A user-managed runtime configuration naming an agent backend (`omp` or `codex`), Provider, model, reasoning effort, and applicable capabilities (`coordination`, `backend`, `frontend`, `fullstack`, `complex`, `research`, `review`), configured globally or overridden per Project without fixed role seats.
+**Execution profile**: A user-managed runtime configuration naming an agent backend (`omp`, `codex`, `claude`, or `acp`), optional Harness instance, Provider, model, reasoning effort, and applicable capabilities (`coordination`, `backend`, `frontend`, `fullstack`, `complex`, `research`, `review`), configured globally or overridden per Project without fixed role seats.
 _Avoid_: Fixed role slot, Agent backend, Provider
+
+**Harness instance**: A user-managed local CLI or ACP execution runtime bound to one driver (`omp`, `codex`, `claude`, or `acp`), authentication mode (`native_subscription` or `custom_provider`), optional binary/args override, and optional isolated `configDir` for multi-account BYOS reuse without copying credentials.
+_Avoid_: Credential store, Execution profile, Provider
 
 **Execution selection**: The immutable snapshot recorded on a Run, Task owner, Collaboration, or ReviewResult capturing which execution profile was selected, which responsibility and capability matched, and why.
 _Avoid_: Live settings reference, team seat
@@ -123,3 +126,9 @@ _Avoid_: Task, explicit request, authorization
 proposed scope, recommendation, related work and admission holds. A would-accept result describes
 eligibility; the observation retains its own recorded outcome and creates no work.
 _Avoid_: Active repair, delivered result, automatic execution
+
+**Control plane**: The unified authority, hold, recovery, and read-only audit surface covering Web requests, Issue commands, PR/Issue follow-ups, proactive maintenance rules, outbound reply reconciliation, and fixed-revision delivery receipts for a Project.
+_Avoid_: Second scheduler, raw event dump
+
+**Execution sandbox**: A repository's configured command execution boundary—either local Git `worktree` isolation or a hardened `docker` container with optional fail-closed enforcement for automatic maintenance.
+_Avoid_: Prompt rule, branch protection

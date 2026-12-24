@@ -11,7 +11,8 @@ export type Page =
   | 'team'
   | 'project'
   | 'records'
-  | 'sources';
+  | 'sources'
+  | 'control-plane';
 export interface Route {
   page: Page;
   projectId?: string;
@@ -21,7 +22,16 @@ export interface Route {
   view?: string;
 }
 
-const pages: Page[] = ['conversation', 'brief', 'work', 'team', 'project', 'records', 'sources'];
+const pages: Page[] = [
+  'conversation',
+  'brief',
+  'work',
+  'team',
+  'project',
+  'records',
+  'sources',
+  'control-plane',
+];
 
 export function parseRoute(hash: string): Route {
   let parts: string[];
