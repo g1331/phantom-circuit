@@ -6,16 +6,17 @@ import { useLocale } from './locale/provider.tsx';
 export function maintenanceModeKey(
   mode: MaintenanceRule['mode'],
   kind: MaintenanceKind,
-  automaticKinds: readonly MaintenanceKind[] = ['issue'],
+  automaticKinds: readonly MaintenanceKind[] = ['issue', 'ci'],
 ) {
   if (mode !== 'auto') return `maintenance.${mode}` as const;
-  return automaticKinds.includes(kind) ? 'maintenance.autoIssue' : 'maintenance.autoCiPending';
+  if (!automaticKinds.includes(kind)) return 'maintenance.autoPending' as const;
+  return kind === 'issue' ? 'maintenance.autoIssue' : 'maintenance.autoCi';
 }
 
 export function MaintenanceRuleForm({
   repoId,
   rule,
-  automaticKinds = ['issue'],
+  automaticKinds = ['issue', 'ci'],
   onSaved,
 }: {
   repoId: string;
@@ -76,7 +77,13 @@ export function MaintenanceRuleForm({
       </label>
       {mode === 'auto' && (
         <p className="muted maintenance-mode-note">
-          {t(autoActive ? 'maintenance.autoNoteIssue' : 'maintenance.autoNoteCi')}
+          {t(
+            !autoActive
+              ? 'maintenance.autoNotePending'
+              : kind === 'issue'
+                ? 'maintenance.autoNoteIssue'
+                : 'maintenance.autoNoteCi',
+          )}
         </p>
       )}
       <label>

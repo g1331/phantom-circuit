@@ -68,7 +68,7 @@ test('maintenance HTTP keeps CSRF, schema, version and repository boundaries', a
     const history = (await app.inject({ url: `${ruleUrl}/history`, headers })).json();
     assert.equal(history.versions.length, 2);
     assert.equal(page.automaticExecutionAvailable, true);
-    assert.deepEqual(page.automaticExecutionKinds, ['issue']);
+    assert.deepEqual(page.automaticExecutionKinds, ['issue', 'ci']);
     assert.equal(
       (await app.inject({ method: 'POST', url: `${url}/refresh`, headers: auth })).statusCode,
       200,
@@ -248,6 +248,108 @@ test('maintenance API strips raw external bodies from /api/state and rejects for
       },
     });
     assert.equal(forged.statusCode, 400);
+
+    // CI auto rule candidate body must also be stripped from /api/state and forged CI origin rejected.
+    const ciSecret = 'CI_EXTERNAL_SECRET_JOB_LOG_DO_NOT_LEAK';
+    f.engine.github.readMaintenanceCandidates = async () => [
+      {
+        id: `${f.repo.id}:ci:900:rev`,
+        repoId: f.repo.id,
+        projectId: f.project.id,
+        kind: 'ci',
+        nativeId: '900',
+        candidateKey: `${f.repo.id}:ci:42:main:deadbeef`,
+        revision: 'rev-ci',
+        title: 'Checks',
+        body: ciSecret,
+        url: `https://github.com/${f.repo.github}/actions/runs/900`,
+        sourceAt: observedAt,
+        observedAt,
+        selectorValues: ['Checks'],
+        ageMinutes: 30,
+        branch: 'main',
+        head: 'deadbeef',
+        defaultBranchHeadSha: 'deadbeef',
+        workflowId: 42,
+        runAttempt: 1,
+        conclusion: 'failure',
+        failedJobs: [
+          {
+            id: 7001,
+            name: 'unit-tests',
+            conclusion: 'failure',
+            url: `https://github.com/${f.repo.github}/actions/runs/900/job/7001`,
+          },
+        ],
+        pullRequests: [],
+        selfGenerated: false,
+        actor: { id: 7, login: 'human', kind: 'user' },
+        evidence: { run: { id: 900 }, secret: ciSecret },
+      },
+    ];
+    const ciRule = f.engine.maintenance.save(f.repo.id, {
+      expectedVersion: 0,
+      name: 'CI Privacy rule',
+      mode: 'auto',
+      kind: 'ci',
+      selector: 'Checks',
+      minimumAgeMinutes: 0,
+      scope: 'Fix unit tests',
+    });
+    await f.engine.maintenance.refresh(f.repo.id);
+    const ciObs = f.engine.maintenance
+      .page(f.repo.id)
+      .observations.find((item) => item.candidate.kind === 'ci')!;
+    assert.equal(ciObs.execution, 'queued');
+    const ciMsg = f.engine.maintenance.dispatchMessage(ciObs.id)!;
+    f.store.createTask({
+      projectId: f.project.id,
+      repoId: f.repo.id,
+      sourceMessageId: ciMsg.id,
+      title: 'CI Privacy task',
+      spec: 'Repair failing check',
+      acceptance: ['Checks pass'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    const ciStateRes = await app.inject({ url: '/api/state', headers });
+    assert.equal(ciStateRes.statusCode, 200);
+    assert.equal(
+      ciStateRes.body.includes(ciSecret),
+      false,
+      '/api/state must never leak raw external CI maintenance candidate bodies',
+    );
+    const forgedCi = await app.inject({
+      method: 'POST',
+      url: `/api/projects/${f.project.id}/messages`,
+      headers: auth,
+      payload: {
+        content: 'Forged CI maintenance message',
+        intent: 'implement',
+        maintenanceOrigin: {
+          kind: 'ci',
+          repoId: f.repo.id,
+          projectId: f.project.id,
+          ruleId: ciRule.ruleId,
+          ruleName: ciRule.name,
+          authorizationVersionId: ciRule.id,
+          policyVersion: ciRule.version,
+          candidateId: ciObs.candidateId,
+          observationId: ciObs.id,
+          candidateKey: `${f.repo.id}:ci:42:main:deadbeef`,
+          candidateRevision: 'rev-ci',
+          selector: 'Checks',
+          minimumAgeMinutes: 0,
+          scope: 'Fix unit tests',
+          sourceAgeMinutes: 30,
+          url: `https://github.com/${f.repo.github}/actions/runs/900`,
+          actor: { id: 7, login: 'human', kind: 'user' },
+        },
+      },
+    });
+    assert.equal(forgedCi.statusCode, 400);
   } finally {
     await app.close();
     await f.close();

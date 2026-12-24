@@ -11,7 +11,7 @@ import { maintenanceModeKey } from './maintenance-rule-form.tsx';
 
 export function MaintenanceHistory({
   rule,
-  automaticKinds = ['issue'],
+  automaticKinds = ['issue', 'ci'],
 }: {
   rule: MaintenanceRule;
   automaticKinds?: readonly MaintenanceKind[];

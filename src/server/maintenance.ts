@@ -15,17 +15,31 @@ import {
   type MaintenanceRule,
 } from '../shared/maintenance.ts';
 import type { Message, Task } from '../shared/types.ts';
-import { isExternalDelivery } from '../shared/task-history.ts';
+import { isExternalDelivery, taskDeliveryPR } from '../shared/task-history.ts';
 import { Store, Fault, id, now, redact } from './store.ts';
 import type { GitHub } from './github.ts';
 import { isHostMergedCommit, isHostOwnedIssue, observationCandidateKey } from './store-maintenance.ts';
 
-/** Candidate kinds whose `auto` mode currently executes work (#109 will add `'ci'`). */
-export const AUTOMATIC_MAINTENANCE_KINDS: readonly MaintenanceKind[] = ['issue'];
+/** Candidate kinds whose `auto` mode executes work on the shared M2/M3 lifecycle. */
+export const AUTOMATIC_MAINTENANCE_KINDS: readonly MaintenanceKind[] = ['issue', 'ci'];
 
 const identity = (text: string) => createHash('sha256').update(text).digest('hex');
 
 function contentFingerprint(candidate: MaintenanceCandidate): string {
+  if (candidate.kind === 'ci') {
+    return identity(
+      JSON.stringify({
+        workflowId: candidate.workflowId,
+        branch: candidate.branch,
+        head: candidate.head,
+        conclusion: candidate.conclusion,
+        failedJobs: (candidate.failedJobs ?? [])
+          .map((job) => `${job.name}:${job.conclusion}`)
+          .sort(),
+        selectors: [...candidate.selectorValues].sort(),
+      }),
+    );
+  }
   return identity(
     JSON.stringify({
       title: candidate.title,
@@ -44,6 +58,7 @@ export class Maintenance {
     private github: GitHub,
     private chat?: (message: Message) => Promise<string>,
     private onRuleUpdated?: (rule: MaintenanceRule) => void,
+    private onStaleWork?: (stale: { messageIds: string[]; taskIds: string[] }) => void,
   ) {}
 
   rules(repoId: string) {
@@ -103,6 +118,7 @@ export class Maintenance {
           ...observation,
           execution: 'held_stale',
           executionReason: '维护规则已更新，旧版本判断已失效',
+          executionCode: 'maintenance_rule_version_stale',
           updatedAt: at,
         });
         if (observation.clarificationId) {
@@ -153,6 +169,7 @@ export class Maintenance {
     if (!primaryTask) return undefined;
     let authorizationStatus: MaintenanceLinkedWork['authorizationStatus'] = 'valid';
     let authorizationReason: string | undefined;
+    let authorizationCode: string | undefined;
     if (['done', 'cancelled'].includes(primaryTask.stage)) {
       authorizationStatus = 'historical';
     } else if (primaryTask.maintenanceOrigin) {
@@ -164,6 +181,7 @@ export class Maintenance {
       if (!check.ok) {
         authorizationStatus = 'held';
         authorizationReason = check.reason;
+        authorizationCode = check.code;
       }
     }
     return {
@@ -173,6 +191,7 @@ export class Maintenance {
       control: primaryTask.control,
       pausedByUser: primaryTask.pausedByUser,
       blocked: primaryTask.blocked,
+      ...(primaryTask.blockedDescriptor ? { blockedDescriptor: primaryTask.blockedDescriptor } : {}),
       issue: primaryTask.issue,
       issueUrl: primaryTask.issueUrl,
       pr: primaryTask.pr,
@@ -180,6 +199,7 @@ export class Maintenance {
       completion: primaryTask.completion,
       authorizationStatus,
       ...(authorizationReason ? { authorizationReason } : {}),
+      ...(authorizationCode ? { authorizationCode } : {}),
     };
   }
 
@@ -266,12 +286,43 @@ export class Maintenance {
     const repo = this.store.repo(repoId);
     const rules = this.rules(repoId).filter((rule) => rule.mode !== 'off');
     if (!rules.length) return;
+    const kinds = new Set(rules.map((rule) => rule.kind));
     try {
-      const candidates = await this.github.readMaintenanceCandidates(
-        repo,
-        new Set(rules.map((rule) => rule.kind)),
-      );
-      this.store.transaction(() => {
+      const candidates = await this.github.readMaintenanceCandidates(repo, kinds);
+      const ciSnapshot = this.github.consumeMaintenanceCiSnapshot(repoId);
+      const stale = this.store.transaction(() => {
+        const previousHealth = this.store.get('maintenanceHealth', repoId);
+        const inferredCi =
+          !ciSnapshot && kinds.has('ci')
+            ? candidates.find(
+                (item) => item.kind === 'ci' && item.branch && item.defaultBranchHeadSha,
+              )
+            : undefined;
+        this.store.put('maintenanceHealth', repoId, {
+          ...(previousHealth?.defaultBranch ? { defaultBranch: previousHealth.defaultBranch } : {}),
+          ...(previousHealth?.defaultBranchHeadSha
+            ? { defaultBranchHeadSha: previousHealth.defaultBranchHeadSha }
+            : {}),
+          ...(previousHealth?.workflows ? { workflows: previousHealth.workflows } : {}),
+          ...(ciSnapshot
+            ? {
+                defaultBranch: ciSnapshot.defaultBranch,
+                defaultBranchHeadSha: ciSnapshot.defaultBranchHeadSha,
+                workflows: ciSnapshot.workflows,
+              }
+            : inferredCi
+              ? {
+                  defaultBranch: inferredCi.branch,
+                  defaultBranchHeadSha: inferredCi.defaultBranchHeadSha,
+                }
+              : {}),
+          id: repoId,
+          status: 'healthy',
+          checkedAt: now(),
+        });
+        const invalidated = kinds.has('ci')
+          ? this.revalidateActiveCiWork(repoId)
+          : { messageIds: [], taskIds: [] };
         const current = this.rules(repoId);
         for (const rule of rules) {
           // Reads may race configuration changes. Only the exact retained version can commit.
@@ -280,14 +331,17 @@ export class Maintenance {
             if (candidate.kind === rule.kind) this.observe(rule, candidate);
           }
         }
-        this.store.put('maintenanceHealth', repoId, {
-          id: repoId,
-          status: 'healthy',
-          checkedAt: now(),
-        });
+        return invalidated;
       });
+      if (stale.messageIds.length || stale.taskIds.length) this.onStaleWork?.(stale);
     } catch (error) {
+      const previousHealth = this.store.get('maintenanceHealth', repoId);
       this.store.put('maintenanceHealth', repoId, {
+        ...(previousHealth?.defaultBranch ? { defaultBranch: previousHealth.defaultBranch } : {}),
+        ...(previousHealth?.defaultBranchHeadSha
+          ? { defaultBranchHeadSha: previousHealth.defaultBranchHeadSha }
+          : {}),
+        ...(previousHealth?.workflows ? { workflows: previousHealth.workflows } : {}),
         id: repoId,
         status: 'unavailable',
         checkedAt: now(),
@@ -295,6 +349,119 @@ export class Maintenance {
       });
       throw error;
     }
+  }
+
+  private revalidateActiveCiWork(repoId: string): { messageIds: string[]; taskIds: string[] } {
+    const at = now();
+    const messageIds: string[] = [];
+    const taskIds: string[] = [];
+    for (const observation of this.store.list('maintenanceObservation')) {
+      if (
+        observation.repoId !== repoId ||
+        observation.taskIds.length > 0 ||
+        !['queued', 'assessing', 'awaiting_decision'].includes(observation.execution)
+      )
+        continue;
+      const candidate = this.store.get('maintenanceCandidate', observation.candidateId);
+      const rule = this.store.get('maintenanceRule', observation.authorizationVersionId);
+      if (!candidate || candidate.kind !== 'ci' || !rule) continue;
+      let auth: MaintenanceAuthorization;
+      try {
+        auth =
+          (observation.messageId
+            ? this.store.get('message', observation.messageId)?.maintenanceOrigin
+            : undefined) ?? this.authorizationFor(rule, candidate, observation);
+      } catch {
+        continue;
+      }
+      const check = this.store.revalidateMaintenanceAuthority(auth, 'assess', {
+        sourceMessageId: observation.messageId,
+      });
+      if (
+        !check.ok &&
+        ['maintenance_ci_head_moved', 'maintenance_ci_superseded'].includes(check.code)
+      ) {
+        this.store.put('maintenanceObservation', observation.id, {
+          ...observation,
+          execution: 'held_stale',
+          executionReason: check.reason,
+          executionCode: check.code,
+          updatedAt: at,
+        });
+        if (observation.clarificationId) {
+          const clarification = this.store.get('clarification', observation.clarificationId);
+          if (clarification && clarification.status === 'open' && !clarification.taskId) {
+            this.store.put('clarification', clarification.id, {
+              ...clarification,
+              status: 'cancelled',
+              updatedAt: at,
+            });
+          }
+        }
+        if (observation.messageId) messageIds.push(observation.messageId);
+      }
+    }
+    for (const task of this.store.list('task')) {
+      if (
+        task.repoId !== repoId ||
+        task.maintenanceOrigin?.kind !== 'ci' ||
+        ['done', 'cancelled'].includes(task.stage)
+      )
+        continue;
+      const check = this.store.revalidateMaintenanceAuthority(task.maintenanceOrigin, 'continue', {
+        taskId: task.id,
+      });
+      if (!check.ok && check.code !== 'maintenance_admission_paused') {
+        if (!task.pausedByUser && task.control === 'active') {
+          this.store.updateTaskControl(
+            task.id,
+            {
+              control: 'paused',
+              pausedByUser: false,
+              blocked: check.reason,
+              blockedDescriptor: { code: check.code, detail: check.reason },
+            },
+            'pause',
+            { source: 'host', reason: 'maintenance_ci_stale' },
+          );
+        }
+        taskIds.push(task.id);
+      }
+    }
+    return { messageIds, taskIds };
+  }
+
+  /** Targeted live freshness check for an active default-branch CI repair before host merge. */
+  async refreshCiFreshness(task: Task) {
+    if (
+      task.maintenanceOrigin?.kind !== 'ci' ||
+      !task.maintenanceOrigin.ci ||
+      ['done', 'cancelled'].includes(task.stage) ||
+      task.prState === 'merged' ||
+      task.remoteMerge ||
+      task.deliveryRevision
+    )
+      return;
+    const repo = this.store.repo(task.repoId);
+    const ci = task.maintenanceOrigin.ci;
+    const freshness = await this.github.readMaintenanceCiFreshness(repo, {
+      workflowId: ci.workflowId,
+      branch: ci.branch,
+    });
+    this.store.transaction(() => {
+      const existing = this.store.get('maintenanceHealth', repo.id);
+      const workflows = { ...(existing?.workflows ?? {}) };
+      if (freshness.workflow) workflows[`${ci.workflowId}:${ci.branch}`] = freshness.workflow;
+      this.store.put('maintenanceHealth', repo.id, {
+        id: repo.id,
+        status: existing?.status ?? 'healthy',
+        checkedAt: existing?.checkedAt ?? freshness.checkedAt,
+        ...(existing?.reason ? { reason: existing.reason } : {}),
+        defaultBranch: freshness.defaultBranch,
+        defaultBranchHeadSha: freshness.defaultBranchHeadSha,
+        workflows,
+      });
+    });
   }
 
   private observe(rule: MaintenanceRule, candidate: MaintenanceCandidate) {
@@ -349,6 +516,7 @@ export class Maintenance {
     });
     const hostSelfGenerated =
       candidate.selfGenerated ||
+      candidate.actor?.kind === 'bot' ||
       (candidate.kind === 'issue' &&
         isHostOwnedIssue(this.store, rule.repoId, {
           number: candidate.issue,
@@ -378,14 +546,29 @@ export class Maintenance {
           inputIds.has(assessment.inputId) &&
           (assessment.admission !== undefined || assessment.disposition.status === 'queued'),
       );
-    const competingAssessment = this.store
-      .list('maintenanceObservation')
-      .find(
-        (item) =>
-          item.repoId === rule.repoId &&
-          ['queued', 'assessing', 'accepted', 'awaiting_decision'].includes(item.execution) &&
-          observationCandidateKey(this.store, item) === candidateKey,
-      );
+    const competingAssessment = this.store.list('maintenanceObservation').find((item) => {
+      if (
+        item.repoId !== rule.repoId ||
+        !['queued', 'assessing', 'accepted', 'awaiting_decision'].includes(item.execution)
+      )
+        return false;
+      if (observationCandidateKey(this.store, item) === candidateKey) return true;
+      if (
+        candidate.kind === 'ci' &&
+        candidate.workflowId !== undefined &&
+        candidate.branch !== undefined &&
+        item.execution !== 'accepted'
+      ) {
+        const other = this.store.get('maintenanceCandidate', item.candidateId);
+        if (
+          other?.kind === 'ci' &&
+          other.workflowId === candidate.workflowId &&
+          other.branch === candidate.branch
+        )
+          return true;
+      }
+      return false;
+    });
     const priorNoActionSameContent = this.store
       .list('maintenanceObservation')
       .some((item) => {
@@ -402,19 +585,52 @@ export class Maintenance {
           contentFingerprint(priorCandidate) === contentFingerprint(candidate)
         );
       });
-    const judgments = [
+    const headMatchesTip =
+      candidate.kind !== 'ci' ||
+      !candidate.defaultBranchHeadSha ||
+      candidate.head === candidate.defaultBranchHeadSha;
+    const judgments: MaintenanceObservation['judgments'] = [
       {
+        code: rule.kind === 'issue' ? 'selector_label' : 'selector_workflow',
+        params: { selector: rule.selector },
         condition: `匹配${rule.kind === 'issue' ? '标签' : '工作流'}：${rule.selector}`,
         matched: candidate.selectorValues.includes(rule.selector),
       },
       {
+        code: 'minimum_age',
+        params: { minutes: rule.minimumAgeMinutes },
         condition: `来源已等待至少 ${rule.minimumAgeMinutes} 分钟`,
         matched: candidate.ageMinutes >= rule.minimumAgeMinutes,
       },
-      { condition: '来源活动由外部人类发起且没有宿主标记', matched: !hostSelfGenerated },
-      { condition: '没有已有工作关联', matched: tasks.length === 0 && !competingAssessment },
-      { condition: '没有关联 PR 的 CI', matched: candidate.pullRequests.length === 0 },
-      { condition: '显式请求继续由原接收入口处理', matched: !explicit && !pendingRequest },
+      {
+        code: 'human_external',
+        condition: '来源活动由外部人类发起且没有宿主标记',
+        matched: !hostSelfGenerated,
+      },
+      {
+        code: 'no_existing_work',
+        condition: '没有已有工作关联',
+        matched: tasks.length === 0 && !competingAssessment,
+      },
+      {
+        code: 'no_bound_pr',
+        condition: '没有关联 PR 的 CI',
+        matched: candidate.pullRequests.length === 0,
+      },
+      {
+        code: 'no_explicit_intake',
+        condition: '显式请求继续由原接收入口处理',
+        matched: !explicit && !pendingRequest,
+      },
+      ...(rule.kind === 'ci'
+        ? [
+            {
+              code: 'ci_head_fresh',
+              condition: '失败提交仍是默认分支最新提交',
+              matched: headMatchesTip,
+            },
+          ]
+        : []),
     ];
     const holdReasons: string[] = [];
     if (this.store.project(rule.projectId).admissionPaused) holdReasons.push('用户已暂停团队接收');
@@ -425,10 +641,20 @@ export class Maintenance {
         );
     if (!this.store.repo(rule.repoId).authorized) holdReasons.push('仓库尚未授权');
     if (competingAssessment) holdReasons.push('该候选已有进行中的自动维护');
+    if (!headMatchesTip) holdReasons.push('默认分支已推进到新提交');
     if (rule.mode === 'auto' && rule.kind === 'issue' && AUTOMATIC_MAINTENANCE_KINDS.includes('issue')) {
       if (!candidate.nodeId) holdReasons.push('候选 Issue 缺少远端节点身份');
       if (!candidate.actor || candidate.actor.kind !== 'user')
         holdReasons.push('候选 Issue 发起者不是已核实的人类用户');
+    }
+    if (rule.mode === 'auto' && rule.kind === 'ci' && AUTOMATIC_MAINTENANCE_KINDS.includes('ci')) {
+      if (
+        candidate.workflowId === undefined ||
+        !candidate.branch ||
+        !candidate.head ||
+        !Number.isInteger(Number(candidate.nativeId))
+      )
+        holdReasons.push('候选 CI 缺少必要工作流或提交身份');
     }
     const wouldAccept = judgments.every((item) => item.matched) && holdReasons.length === 0;
     const observationId = createHash('sha256')
@@ -520,6 +746,14 @@ export class Maintenance {
         },
       };
     }
+    const runId = Number(candidate.nativeId);
+    if (
+      candidate.workflowId === undefined ||
+      !candidate.branch ||
+      !candidate.head ||
+      !Number.isInteger(runId)
+    )
+      throw new Fault('维护候选 CI 身份不完整', 409);
     return {
       kind: 'ci',
       repoId: rule.repoId,
@@ -538,20 +772,17 @@ export class Maintenance {
       sourceAgeMinutes: observation.sourceAgeMinutes,
       url: candidate.url,
       actor,
-      ...(candidate.workflowId !== undefined && candidate.branch && candidate.head
-        ? {
-            ci: {
-              workflowId: candidate.workflowId,
-              workflowName: candidate.title,
-              runId: Number(candidate.nativeId),
-              runAttempt: candidate.runAttempt ?? 1,
-              branch: candidate.branch,
-              headSha: candidate.head,
-              conclusion: candidate.conclusion ?? 'failure',
-              url: candidate.url,
-            },
-          }
-        : {}),
+      ci: {
+        workflowId: candidate.workflowId,
+        workflowName: candidate.title,
+        runId,
+        runAttempt: candidate.runAttempt ?? 1,
+        branch: candidate.branch,
+        headSha: candidate.head,
+        conclusion: candidate.conclusion ?? 'failure',
+        url: candidate.url,
+        ...(candidate.failedJobs?.length ? { failedJobs: candidate.failedJobs } : {}),
+      },
     };
   }
 
@@ -593,12 +824,15 @@ export class Maintenance {
             'maintenance_competing_assessment',
             'maintenance_explicit_intake_owns',
             'maintenance_self_generated',
+            'maintenance_ci_head_moved',
+            'maintenance_ci_superseded',
           ].includes(check.code)
         ) {
           this.store.put('maintenanceObservation', observation.id, {
             ...observation,
             execution: 'held_stale',
             executionReason: check.reason,
+            executionCode: check.code,
             updatedAt: now(),
           });
         }
@@ -724,9 +958,18 @@ export class Maintenance {
         sourceMessageId: message.id,
       });
       const isStale =
-        (!check.ok && (check.staleRule || check.code.startsWith('maintenance_rule_'))) ||
+        (!check.ok &&
+          (check.staleRule ||
+            check.code.startsWith('maintenance_rule_') ||
+            check.code.startsWith('maintenance_ci_'))) ||
         (failure instanceof Fault &&
-          !!failure.descriptor?.code?.startsWith('maintenance_rule_'));
+          (!!failure.descriptor?.code?.startsWith('maintenance_rule_') ||
+            !!failure.descriptor?.code?.startsWith('maintenance_ci_')));
+      const executionCode = !check.ok
+        ? check.code
+        : failure instanceof Fault
+          ? failure.descriptor?.code
+          : undefined;
       this.store.transaction(() => {
         this.store.put('maintenanceObservation', observation.id, {
           ...observation,
@@ -736,6 +979,7 @@ export class Maintenance {
             : failure
               ? redact(String(failure))
               : 'PM 回合未记录任务、澄清或明确无需行动决定',
+          ...(executionCode ? { executionCode } : {}),
           updatedAt: now(),
         });
       });
@@ -814,8 +1058,9 @@ export class Maintenance {
       );
       return;
     }
-    // Seam for #109 (default-branch CI): reply on tracking Issue or delivery PR.
-    const number = task.issue ?? task.pr;
+    // Default-branch CI (#109): reply on tracking Issue or delivery PR (including PR #116 no-Issue mode).
+    const prNumber = taskDeliveryPR(task);
+    const number = task.issue ?? prNumber;
     if (auth.kind === 'ci' && number !== undefined) {
       this.queueReply(
         auth.observationId,
@@ -849,11 +1094,17 @@ export class Maintenance {
         (task.control === 'paused' && !isExternalDelivery(task))
       )
         throw new Fault('维护任务尚未完整交付，不能发送完成回复', 409);
+      const expectedTargetKind: 'issue' | 'pr' =
+        maintenance.auth.kind === 'issue' ? 'issue' : task.issue ? 'issue' : 'pr';
       const expectedTarget =
         maintenance.auth.kind === 'issue'
           ? maintenance.auth.issue?.number
-          : (task.issue ?? task.pr);
-      if (expectedTarget !== reply.targetNumber || task.repoId !== reply.repoId)
+          : (task.issue ?? taskDeliveryPR(task));
+      if (
+        expectedTargetKind !== reply.targetKind ||
+        expectedTarget !== reply.targetNumber ||
+        task.repoId !== reply.repoId
+      )
         throw new Fault('维护回复目标绑定不一致', 409);
     }
   }

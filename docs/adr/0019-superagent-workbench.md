@@ -1,9 +1,9 @@
 # An event-driven development team with a visual workbench
 
-Status: M1, M2, M3 rule management/observation, and M3 automatic Issue maintenance are implemented
-and verified through the host checks below (live isolated real-GitHub Issue acceptance evidence
-will be recorded in the M3 section upon isolated acceptance completion). M3 default-branch CI
-auto-repair (Issue #109) and M4 remain planned; CI rules in `auto` mode remain observation-only.
+Status: M1, M2, M3 rule management/observation, M3 automatic Issue maintenance, and M3
+default-branch CI auto-repair (Issue #109) are implemented and verified through the host checks
+below. Full M3 acceptance remains pending isolated real-GitHub CI auto-repair acceptance on
+`acceptance/m3-ci-repair` (evidence placeholder below); M4 remains planned.
 Existing installations require an explicit update; source integration does not change a running
 service.
 
@@ -141,9 +141,9 @@ Sources combines receiving health with repository, sender, command, and cutoff c
 Settings groups model execution, team instructions, repositories, documents, and run history.
 Connected sources include Web requests, authorized GitHub Issues, and M2's repository-enabled
 feedback from bound Issues, PRs, reviews, and CI. Sources also contains M3 maintenance rules,
-version history, candidate observations, linked work, authorization basis, and original-Issue reply
-status; automatic execution is enabled for `auto` Issue rules, while default-branch CI rules remain
-observation-only until Issue #109.
+version history, candidate observations, linked work, authorization basis, and GitHub result-reply
+status; automatic execution is enabled for both `auto` Issue rules and `auto` default-branch CI
+rules.
 
 Acceptance:
 
@@ -373,11 +373,58 @@ running service, `C:\Users\admin\.phantom`, and `master`):
   (history `[2, 1]`) retained historical observation-to-Task/reply traceability with zero
   duplicate Tasks or replies.
 
-#### Remaining automatic CI increment (Issue #109)
+#### Automatic default-branch CI repair increment (Issue #109)
 
-Default-branch CI automatic repair (`kind === 'ci'`, `mode === 'auto'`) remains planned for
-Issue #109; CI rules saved in `auto` mode remain observation-only with zero execution or outbound
-writes. The M3 direction and acceptance criteria below remain authoritative across both increments:
+Default-branch CI rules saved in `auto` mode (`AUTOMATIC_MAINTENANCE_KINDS = ['issue', 'ci']`)
+now execute through the same `Store`, `Engine`, `Task`, `Run`, and `Operation` lifecycle without
+introducing a second work scheduler:
+
+- **Default-branch CI provenance & freshness polling**: `readMaintenanceCandidates` queries
+  GitHub's default branch, its current tip SHA (`repos/:owner/:repo/branches/:defaultBranch`),
+  and the newest run per workflow (`workflows/:id/runs?branch=:defaultBranch&per_page=1`),
+  excluding `pull_request` / `pull_request_target` events and foreign `head_repository` fork runs
+  so fork PRs cannot spoof default-branch CI. Newer passing or pending runs supersede old
+  failures and update the retained workflow health snapshot. For failing latest runs only, the
+  adapter fetches bounded failed jobs (`runs/:id/jobs?per_page=100`, up to 20) into candidate
+  evidence without spending model turns while waiting for `minimumAgeMinutes`. Failures whose
+  `head_sha !== defaultBranchHeadSha` fail the freshness judgment (`默认分支已推进到新提交`) and
+  stay local observations.
+- **Bound-PR routing, deduplication & self-repair suppression**: Bound-PR CI stays exclusively on
+  M2 `GitHubFollowUps` (excluded by `pullRequests.length > 0` plus event/repository guards).
+  Logical dedup (`${repoId}:ci:${workflowId}:${branch}:${headSha}`) and an active-workflow guard
+  link repeated polls, re-runs, and subsequent failing commits on the same `(repoId, 'ci', workflowId, branch)`
+  to the active unfinished repair Task instead of spawning competing Tasks. Self-triggered runs
+  from host merges are suppressed via `isHostMergedCommit` (`task.head`,
+  `task.deliveryRevision?.commit`, `task.remoteMerge?.mergeCommit`, and `merge-pr` Operation
+  `merge_commit_sha`) even when merged under the user's `gh` token.
+- **Freshness revalidation across continuation & pre-merge `finalize`**:
+  `validateKindFreshness(auth, phase)` runs inside `revalidateMaintenanceAuthority` across
+  `assess`, `create`, `continue`, and `external_write`. During `scan()`, newly observed passing
+  runs or default-branch HEAD drift invalidate in-flight assessments (`held_stale`) and cleanly
+  pause unmerged CI repair Tasks (`pausedByUser: false`, preserving `pausedByUser: true` and
+  historical records without spurious Incidents). Immediately before host merge in `finalize()`,
+  `refreshCiFreshness` performs a live check of the default-branch HEAD SHA and newest workflow
+  run so an already-resolved failure never merges an obsolete repair.
+- **PR #116 Issue registration & confirmed result replies**: CI repair Tasks keep
+  `hasImportedIssue(task) === false` and preserve PR #116 `registrationDecision` validation.
+  Default `{ mode: 'issue', basis: 'default' }` publishes a tracking Issue containing the CI run
+  URL, checked commit SHA, rule version (`authorizationVersionId`), permitted repair scope, and
+  failed jobs; adopted team no-Issue agreements (`{ mode: 'none', basis: 'team', quote, section }`)
+  keep requirements and CI provenance inside the PR body (`issueFree(task) === true`). Final
+  delivery queues one reconcilable `MaintenanceReply` targeting `task.issue ? 'issue' : 'pr'`
+  via the Operation ledger (`maintenance-reply:<id>`). Out-of-scope `no_action` judgments stay
+  local with zero unsolicited GitHub writes and suppress re-run loops on the same broken commit.
+- **Workbench traceability (1280 px & 390 px, `zh-CN` & `en`)**: Sources and linked Task views
+  display both Issue and CI `auto` modes active, CI workflow/branch/short-SHA/conclusion/failed-job
+  details, rule version & scope provenance, tracking Issue or PR-only delivery status, and target-
+  labeled result replies (`Original Issue #N` vs `Tracking Issue #N` / `Delivery PR #N`) with
+  localized English rendering.
+
+Live isolated CI acceptance evidence (`acceptance/m3-ci-repair`): *Pending — to be executed and
+recorded by `@coordinator` in an isolated temporary Store/workspace instance against
+`acceptance/m3-ci-repair` before marking full M3 acceptance complete.*
+
+The M3 direction and acceptance criteria below remain authoritative across all M3 increments:
 
 Add versioned off, observe, and auto modes for inferred candidates. Observe is the default for
 new proactive configuration. Explicit admitted requests remain available in every mode. First

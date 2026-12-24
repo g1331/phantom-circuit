@@ -34,7 +34,7 @@ export async function checkMaintenanceRules(
         projectId: project.id,
         kind: 'issue',
         nativeId: '100',
-        candidateKey: 'issue:100',
+        candidateKey: `${repo.id}:issue:100`,
         nodeId: `I_browser_${width}_100`,
         databaseId: 100,
         revision: 'fixed',
@@ -57,10 +57,10 @@ export async function checkMaintenanceRules(
         projectId: project.id,
         kind: 'ci',
         nativeId: '501',
-        candidateKey: 'ci:9:main:abc1234',
+        candidateKey: `${repo.id}:ci:9:main:abc1234567890`,
         revision: '501:1:failure',
         title: 'Checks',
-        body: 'Default-branch Checks failed at abc1234',
+        body: 'Workflow: Checks (#9)\nBranch: main\nCommit: abc1234567890\nFailed jobs:\n- unit-tests (failure)',
         url: `https://github.com/${repo.github}/actions/runs/501`,
         sourceAt: observedAt,
         observedAt,
@@ -68,13 +68,27 @@ export async function checkMaintenanceRules(
         ageMinutes: 15,
         branch: 'main',
         head: 'abc1234567890',
+        defaultBranchHeadSha: 'abc1234567890',
         workflowId: 9,
         runAttempt: 1,
         conclusion: 'failure',
+        failedJobs: [
+          {
+            id: 5011,
+            name: 'unit-tests',
+            conclusion: 'failure',
+            url: `https://github.com/${repo.github}/actions/runs/501/job/5011`,
+          },
+        ],
         pullRequests: [],
         selfGenerated: false,
         actor: { id: 7, login: 'human', kind: 'user' },
-        evidence: { id: 501, workflow_id: 9, head_branch: 'main', conclusion: 'failure' },
+        evidence: {
+          defaultBranch: 'main',
+          defaultBranchHeadSha: 'abc1234567890',
+          run: { id: 501, workflow_id: 9, head_branch: 'main', conclusion: 'failure' },
+          failedJobs: [{ id: 5011, name: 'unit-tests', conclusion: 'failure' }],
+        },
       };
       engine.github.readMaintenanceCandidates = async (_repo, kinds) => [
         ...(kinds.has('issue') ? [issueCandidate] : []),
@@ -134,11 +148,16 @@ export async function checkMaintenanceRules(
       await panel.locator('form').getByRole('button', { name: '保存新版本', exact: true }).click();
       await panel.locator('.maintenance-rule > summary').filter({ hasText: 'v3' }).waitFor();
 
-      // Add a CI rule in auto mode and verify it remains truthfully observation-only (pending #109).
+      // Add a CI rule in observe mode first (verifying auto option shows CI auto-repair active, NOT pending).
       await panel.getByRole('button', { name: '新增规则', exact: true }).click();
       const ciForm = panel.locator('> form');
       await ciForm.getByRole('combobox', { name: '候选来源', exact: true }).selectOption('ci');
       await ciForm.getByRole('combobox', { name: '模式', exact: true }).selectOption('auto');
+      const ciFormText = await ciForm.innerText();
+      assert.match(ciFormText, /自动（CI 自动修复已启用）/);
+      assert.doesNotMatch(ciFormText, /待实现|执行待实现|pending/i);
+      // Save as observe to verify zero-execution observation of CI candidate & failed jobs.
+      await ciForm.getByRole('combobox', { name: '模式', exact: true }).selectOption('observe');
       await ciForm.getByLabel('规则名称', { exact: true }).fill('Default branch checks');
       await ciForm.getByLabel('工作流（完整名称）', { exact: true }).fill('Checks');
       await ciForm.getByLabel('允许处理范围', { exact: true }).fill('Repair default-branch checks');
@@ -147,14 +166,18 @@ export async function checkMaintenanceRules(
         .locator('.maintenance-rule > summary')
         .filter({ hasText: 'Default branch checks' })
         .waitFor();
-      assert.match(await panel.innerText(), /自动（CI 当前仅观察，执行待实现）/);
       await panel.getByRole('button', { name: '读取候选', exact: true }).click();
       const ciRecord = panel
         .locator('.maintenance-observation')
         .filter({ hasText: 'Checks' })
         .first();
       await ciRecord.waitFor();
-      assert.match(await ciRecord.innerText(), /符合接纳条件/);
+      await ciRecord.locator('summary').click();
+      await ciRecord.getByRole('heading', { name: 'CI 失败详情', exact: true }).waitFor();
+      const ciRecordText = await ciRecord.innerText();
+      assert.match(ciRecordText, /符合接纳条件/);
+      assert.match(ciRecordText, /abc1234/);
+      assert.match(ciRecordText, /unit-tests \(failure\)/);
 
       // Turn the CI rule off as well and verify refresh disables when all rules are off.
       const ciRuleDetails = panel
@@ -169,7 +192,7 @@ export async function checkMaintenanceRules(
         await panel.getByRole('button', { name: '读取候选', exact: true }).isDisabled(),
         true,
       );
-      // Observe, CI-auto-pending, and off modes must create zero Tasks, Runs, or replies.
+      // Observe and off modes must create zero Tasks, Runs, or replies.
       assert.equal(store.list('task').filter((task) => task.projectId === project.id).length, 0);
       assert.equal(store.list('run').filter((run) => run.projectId === project.id).length, 0);
       assert.equal(
@@ -177,7 +200,7 @@ export async function checkMaintenanceRules(
         0,
       );
 
-      // Auto Issue maintenance traceability: rule -> observation -> authorization -> linked work -> reply -> Task view.
+      // Populated Auto Issue + Auto CI (both tracking-Issue and PR #116 no-Issue modes) at 1280 & 390 px, zh-CN & en!
       const autoProject = store.createProject(`Auto maintenance ${width}`, '');
       const autoRepo = store.createRepo({
         projectId: autoProject.id,
@@ -187,16 +210,28 @@ export async function checkMaintenanceRules(
         defaultBranch: 'main',
         authorized: true,
       });
-      const autoCandidate: MaintenanceCandidate = {
-        id: `candidate-auto-${width}`,
+      const noIssueQuote =
+        `For ${autoRepo.github}, do not create Issues; deliver requested work through pull requests.`;
+      const currentTeam = store.currentTeamInstructions(autoProject.id);
+      store.saveTeamInstructions(
+        autoProject.id,
+        {
+          ...currentTeam.sections,
+          repository: `${currentTeam.sections.repository}\n${noIssueQuote}`.trim(),
+        },
+        { source: 'user', baseVersion: currentTeam.version },
+      );
+
+      const autoIssueCandidate: MaintenanceCandidate = {
+        id: `candidate-auto-issue-${width}`,
         repoId: autoRepo.id,
         projectId: autoProject.id,
         kind: 'issue',
         nativeId: '201',
-        candidateKey: 'issue:201',
+        candidateKey: `${autoRepo.id}:issue:201`,
         nodeId: `I_browser_auto_${width}_201`,
         databaseId: 201,
-        revision: 'auto-fixed',
+        revision: 'auto-issue-fixed',
         title: 'Fix install command typo',
         body: 'The README install step uses an outdated flag.',
         url: `https://github.com/${autoRepo.github}/issues/201`,
@@ -214,17 +249,102 @@ export async function checkMaintenanceRules(
           labels: ['docs'],
         },
       };
-      engine.github.readMaintenanceCandidates = async () => [autoCandidate];
+      const autoCiTrackingCandidate: MaintenanceCandidate = {
+        id: `candidate-auto-ci-track-${width}`,
+        repoId: autoRepo.id,
+        projectId: autoProject.id,
+        kind: 'ci',
+        nativeId: '601',
+        candidateKey: `${autoRepo.id}:ci:19:main:abc1234567890`,
+        revision: 'auto-ci-track-fixed',
+        title: 'Checks',
+        body: 'Workflow: Checks (#19)\nBranch: main\nCommit: abc1234567890\nRun: #601 (attempt 1) — failure\nFailed jobs:\n- unit-tests (failure)',
+        url: `https://github.com/${autoRepo.github}/actions/runs/601`,
+        sourceAt: observedAt,
+        observedAt,
+        selectorValues: ['Checks'],
+        ageMinutes: 45,
+        branch: 'main',
+        head: 'abc1234567890',
+        defaultBranchHeadSha: 'abc1234567890',
+        workflowId: 19,
+        runAttempt: 1,
+        conclusion: 'failure',
+        failedJobs: [
+          {
+            id: 6011,
+            name: 'unit-tests',
+            conclusion: 'failure',
+            url: `https://github.com/${autoRepo.github}/actions/runs/601/job/6011`,
+          },
+        ],
+        pullRequests: [],
+        selfGenerated: false,
+        actor: { id: 7, login: 'human', kind: 'user' },
+        evidence: {
+          defaultBranch: 'main',
+          defaultBranchHeadSha: 'abc1234567890',
+          run: { id: 601, workflow_id: 19, head_branch: 'main', conclusion: 'failure' },
+          failedJobs: [{ id: 6011, name: 'unit-tests', conclusion: 'failure' }],
+        },
+      };
+      const autoCiNoIssueCandidate: MaintenanceCandidate = {
+        id: `candidate-auto-ci-noissue-${width}`,
+        repoId: autoRepo.id,
+        projectId: autoProject.id,
+        kind: 'ci',
+        nativeId: '602',
+        candidateKey: `${autoRepo.id}:ci:20:main:def5678901234`,
+        revision: 'auto-ci-noissue-fixed',
+        title: 'Lint',
+        body: 'Workflow: Lint (#20)\nBranch: main\nCommit: def5678901234\nRun: #602 (attempt 1) — failure\nFailed jobs:\n- eslint (failure)',
+        url: `https://github.com/${autoRepo.github}/actions/runs/602`,
+        sourceAt: observedAt,
+        observedAt,
+        selectorValues: ['Lint'],
+        ageMinutes: 30,
+        branch: 'main',
+        head: 'def5678901234',
+        defaultBranchHeadSha: 'def5678901234',
+        workflowId: 20,
+        runAttempt: 1,
+        conclusion: 'failure',
+        failedJobs: [
+          {
+            id: 6021,
+            name: 'eslint',
+            conclusion: 'failure',
+            url: `https://github.com/${autoRepo.github}/actions/runs/602/job/6021`,
+          },
+        ],
+        pullRequests: [],
+        selfGenerated: false,
+        actor: { id: 7, login: 'human', kind: 'user' },
+        evidence: {
+          defaultBranch: 'main',
+          defaultBranchHeadSha: 'def5678901234',
+          run: { id: 602, workflow_id: 20, head_branch: 'main', conclusion: 'failure' },
+          failedJobs: [{ id: 6021, name: 'eslint', conclusion: 'failure' }],
+        },
+      };
+
+      engine.github.readMaintenanceCandidates = async (_repo, kinds) => [
+        ...(kinds.has('issue') ? [autoIssueCandidate] : []),
+        ...(kinds.has('ci') ? [autoCiTrackingCandidate, autoCiNoIssueCandidate] : []),
+      ];
+      let replySeq = 9000;
       engine.github.deliverMaintenanceReply = async (reply, assertAllowed) => {
         assertAllowed();
+        replySeq++;
         return {
-          id: 9001,
+          id: replySeq,
           body: reply.body,
-          html_url: `https://github.com/${autoRepo.github}/issues/${reply.targetNumber}#issuecomment-9001`,
+          html_url: `https://github.com/${autoRepo.github}/${reply.targetKind === 'pr' ? 'pull' : 'issues'}/${reply.targetNumber}#issuecomment-${replySeq}`,
           user: { id: 7, login: 'human', type: 'User' },
         };
       };
-      const autoRule = engine.maintenance.save(autoRepo.id, {
+
+      const autoIssueRule = engine.maintenance.save(autoRepo.id, {
         expectedVersion: 0,
         name: 'Documentation auto',
         mode: 'auto',
@@ -233,14 +353,43 @@ export async function checkMaintenanceRules(
         minimumAgeMinutes: 0,
         scope: 'Only installation documentation',
       });
+      const autoCiRule = engine.maintenance.save(autoRepo.id, {
+        expectedVersion: 0,
+        name: 'Checks CI auto',
+        mode: 'auto',
+        kind: 'ci',
+        selector: 'Checks',
+        minimumAgeMinutes: 0,
+        scope: 'Repair failing unit tests',
+      });
+      const autoLintRule = engine.maintenance.save(autoRepo.id, {
+        expectedVersion: 0,
+        name: 'Lint CI auto',
+        mode: 'auto',
+        kind: 'ci',
+        selector: 'Lint',
+        minimumAgeMinutes: 0,
+        scope: 'Repair lint formatting issues',
+      });
       await engine.maintenance.refresh(autoRepo.id);
-      const autoObs = engine.maintenance.page(autoRepo.id).observations[0];
-      assert.equal(autoObs.execution, 'queued');
-      const dispatched = engine.maintenance.dispatchMessage(autoObs.id)!;
-      const autoTask = store.createTask({
+      const allObs = engine.maintenance.page(autoRepo.id).observations;
+      const issueObs = allObs.find((o) => o.candidate.issue === 201)!;
+      const ciTrackObs = allObs.find(
+        (o) => o.candidate.title === 'Checks' && o.ruleId === autoCiRule.ruleId,
+      )!;
+      const ciNoIssueObs = allObs.find(
+        (o) => o.candidate.title === 'Lint' && o.ruleId === autoLintRule.ruleId,
+      )!;
+      assert.equal(issueObs.execution, 'queued');
+      assert.equal(ciTrackObs.execution, 'queued');
+      assert.equal(ciNoIssueObs.execution, 'queued');
+
+      // 1) Issue auto delivered + original-Issue reply
+      const issueMsg = engine.maintenance.dispatchMessage(issueObs.id)!;
+      const issueTask = store.createTask({
         projectId: autoProject.id,
         repoId: autoRepo.id,
-        sourceMessageId: dispatched.id,
+        sourceMessageId: issueMsg.id,
         title: 'Auto fix installation docs',
         spec: 'Fix README install command typo within permitted maintenance scope.',
         acceptance: ['README install command updated'],
@@ -249,7 +398,7 @@ export async function checkMaintenanceRules(
         complexity: 'normal',
         priority: 0,
       });
-      store.updateTask(autoTask.id, {
+      store.updateTask(issueTask.id, {
         stage: 'done',
         pr: 88,
         prUrl: `https://github.com/${autoRepo.github}/pull/88`,
@@ -261,46 +410,197 @@ export async function checkMaintenanceRules(
         },
         completionDeliveryPending: false,
       });
-      engine.maintenance.outcome(
-        store.task(autoTask.id),
-        '已按维护规则合并修复 PR #88 并关闭原 Issue。',
+      engine.maintenance.outcome(store.task(issueTask.id), 'Delivered PR #88 and closed Issue #201.');
+      await engine.maintenance.sendReply(
+        engine.maintenance.detail(autoRepo.id, issueObs.id).replies[0].id,
       );
-      const queuedReply = engine.maintenance.detail(autoRepo.id, autoObs.id).replies[0];
-      assert.ok(queuedReply);
-      await engine.maintenance.sendReply(queuedReply.id);
 
+      // 2) CI auto tracking-Issue delivered + tracking-Issue reply
+      const ciTrackMsg = engine.maintenance.dispatchMessage(ciTrackObs.id)!;
+      const ciTrackTask = store.createTask({
+        projectId: autoProject.id,
+        repoId: autoRepo.id,
+        sourceMessageId: ciTrackMsg.id,
+        title: 'Auto fix default-branch Checks',
+        spec: 'Fix unit-tests failure on main.',
+        acceptance: ['unit-tests pass on main'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+      });
+      store.updateTask(ciTrackTask.id, {
+        stage: 'done',
+        issue: 301,
+        issueUrl: `https://github.com/${autoRepo.github}/issues/301`,
+        pr: 91,
+        prUrl: `https://github.com/${autoRepo.github}/pull/91`,
+        completion: {
+          source: 'host',
+          completedAt: observedAt,
+          head: '1234567abcdef',
+          base: 'abc1234567890',
+        },
+        completionDeliveryPending: false,
+      });
+      engine.maintenance.outcome(
+        store.task(ciTrackTask.id),
+        'Delivered PR #91 and closed tracking Issue #301.',
+      );
+      await engine.maintenance.sendReply(
+        engine.maintenance.detail(autoRepo.id, ciTrackObs.id).replies[0].id,
+      );
+
+      // 3) CI auto no-Issue mode delivered + PR reply
+      const ciNoIssueMsg = engine.maintenance.dispatchMessage(ciNoIssueObs.id)!;
+      const ciNoIssueTask = store.createTask({
+        projectId: autoProject.id,
+        repoId: autoRepo.id,
+        sourceMessageId: ciNoIssueMsg.id,
+        title: 'Auto fix default-branch Lint',
+        spec: 'Fix eslint failure on main.',
+        acceptance: ['eslint passes on main'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+        registrationDecision: {
+          mode: 'none',
+          basis: 'team',
+          quote: noIssueQuote,
+          section: 'repository',
+        },
+      });
+      store.updateTask(ciNoIssueTask.id, {
+        stage: 'done',
+        pr: 92,
+        prUrl: `https://github.com/${autoRepo.github}/pull/92`,
+        completion: {
+          source: 'host',
+          completedAt: observedAt,
+          head: '2345678abcdef',
+          base: 'def5678901234',
+        },
+        completionDeliveryPending: false,
+      });
+      engine.maintenance.outcome(store.task(ciNoIssueTask.id), 'Delivered PR #92 (no-Issue mode).');
+      await engine.maintenance.sendReply(
+        engine.maintenance.detail(autoRepo.id, ciNoIssueObs.id).replies[0].id,
+      );
+
+      // Verify zh-CN populated state for both Issue & CI rules/observations/replies.
       await page.goto(`${origin}/?maintenance-auto=${width}#/p/${autoProject.id}/sources`);
       await choosePreference(page, 'language', 'zh-CN');
       const autoPanel = page.getByRole('region', { name: '维护规则', exact: true });
-      const autoObsRow = autoPanel.locator('.maintenance-observation').first();
-      await autoObsRow.waitFor();
-      assert.match(await autoPanel.innerText(), /自动（Issue 自动维护已启用）/);
-      assert.match(await autoObsRow.innerText(), /Issue #201/);
-      assert.match(await autoObsRow.innerText(), /已创建自动维护工作/);
-      assert.match(await autoObsRow.innerText(), /回复已送达/);
-      await autoObsRow.locator('summary').click();
-      await autoObsRow.getByRole('heading', { name: '授权依据', exact: true }).waitFor();
-      const autoDetailText = await autoObsRow.innerText();
-      assert.match(autoDetailText, /Documentation auto · v1/);
-      assert.match(autoDetailText, new RegExp(autoRule.id));
-      assert.match(autoDetailText, /Only installation documentation/);
-      assert.match(autoDetailText, /Auto fix installation docs/);
-      assert.match(autoDetailText, /PR #88/);
-      assert.match(autoDetailText, /回复已送达/);
-      assert.match(autoDetailText, /查看原文/);
+      await autoPanel.locator('.maintenance-observation').first().waitFor();
+      const autoPanelZhText = await autoPanel.innerText();
+      assert.match(autoPanelZhText, /自动（Issue 自动维护已启用）/);
+      assert.match(autoPanelZhText, /自动（CI 自动修复已启用）/);
+      assert.doesNotMatch(autoPanelZhText, /待实现/);
+
+      const issueObsRow = autoPanel.locator(`[data-observation-id="${issueObs.id}"]`);
+      const ciTrackObsRow = autoPanel.locator(`[data-observation-id="${ciTrackObs.id}"]`);
+      const ciNoIssueObsRow = autoPanel.locator(`[data-observation-id="${ciNoIssueObs.id}"]`);
+
+      await issueObsRow.locator('summary').click();
+      await issueObsRow.getByRole('heading', { name: '原 Issue 回复', exact: true }).waitFor();
+      const issueZhText = await issueObsRow.innerText();
+      assert.match(issueZhText, /Documentation auto · v1/);
+      assert.match(issueZhText, new RegExp(autoIssueRule.id));
+      assert.match(issueZhText, /原 Issue #201/);
+      assert.match(issueZhText, /PR #88/);
+      assert.match(issueZhText, /回复已送达/);
+
+      await ciTrackObsRow.locator('summary').click();
+      await ciTrackObsRow.getByRole('heading', { name: '交付结果回复', exact: true }).waitFor();
+      const ciTrackZhText = await ciTrackObsRow.innerText();
+      assert.match(ciTrackZhText, /Checks CI auto · v1/);
+      assert.match(ciTrackZhText, new RegExp(autoCiRule.id));
+      assert.match(ciTrackZhText, /abc1234/);
+      assert.match(ciTrackZhText, /unit-tests \(failure\)/);
+      assert.match(ciTrackZhText, /跟踪 Issue #301/);
+      assert.match(ciTrackZhText, /PR #91/);
+      assert.match(ciTrackZhText, /回复已送达/);
+
+      await ciNoIssueObsRow.locator('summary').click();
+      await ciNoIssueObsRow.getByRole('heading', { name: '交付结果回复', exact: true }).waitFor();
+      const ciNoIssueZhText = await ciNoIssueObsRow.innerText();
+      assert.match(ciNoIssueZhText, /Lint CI auto · v1/);
+      assert.match(ciNoIssueZhText, /def5678/);
+      assert.match(ciNoIssueZhText, /无 Issue 模式（PR 交付）/);
+      assert.match(ciNoIssueZhText, /交付 PR #92/);
+      assert.match(ciNoIssueZhText, /回复已送达/);
+
       assert(
         await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
       );
-      await autoObsRow
-        .getByRole('heading', { name: '原 Issue 回复', exact: true })
-        .scrollIntoViewIfNeeded();
+      await ciTrackObsRow.scrollIntoViewIfNeeded();
       await page.screenshot({
         path: resolve(artifacts, `maintenance-auto-sources-${width}.png`),
         fullPage: true,
       });
 
-      // Navigate from the maintenance observation directly to the linked Task page.
-      await autoObsRow.getByRole('link', { name: 'Auto fix installation docs', exact: true }).click();
+      // Switch to English (en) and assert ZERO Han leaks across the entire Maintenance panel!
+      await choosePreference(page, 'language', 'en');
+      const autoPanelEn = page.getByRole('region', { name: 'Maintenance rules', exact: true });
+      await autoPanelEn.waitFor();
+      const autoPanelEnText = await autoPanelEn.innerText();
+      assert.equal(
+        /[\u4e00-\u9fff]/.test(autoPanelEnText),
+        false,
+        `English maintenance panel leaked Han characters: ${autoPanelEnText.match(/[\u4e00-\u9fff].*/)?.[0]}`,
+      );
+      assert.match(autoPanelEnText, /Auto \(Issue maintenance active\)/);
+      assert.match(autoPanelEnText, /Auto \(CI auto-repair active\)/);
+      assert.match(autoPanelEnText, /CI failure details/);
+      assert.match(autoPanelEnText, /Original-Issue reply/);
+      assert.match(autoPanelEnText, /Original Issue #201/);
+      assert.match(autoPanelEnText, /Delivery result reply/);
+      assert.match(autoPanelEnText, /Tracking Issue #301/);
+      assert.match(autoPanelEnText, /PR delivery \(no Issue\)/);
+      assert.match(autoPanelEnText, /Delivery PR #92/);
+      assert.match(autoPanelEnText, /Engineering complete/);
+      assert(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+      );
+      await page.screenshot({
+        path: resolve(artifacts, `maintenance-auto-sources-en-${width}.png`),
+        fullPage: true,
+      });
+
+      // Navigate from CI observation directly to linked CI Task page in English and verify zero Han leaks!
+      await autoPanelEn
+        .locator(`[data-observation-id="${ciTrackObs.id}"]`)
+        .getByRole('link', { name: 'Auto fix default-branch Checks', exact: true })
+        .click();
+      await page
+        .getByRole('heading', { name: 'Auto fix default-branch Checks', exact: true })
+        .waitFor();
+      await page.getByText('Loading panel…').waitFor({ state: 'hidden' });
+      const ciTaskEnText = await page.locator('main').innerText();
+      assert.equal(
+        /[\u4e00-\u9fff]/.test(ciTaskEnText),
+        false,
+        `English CI task view leaked Han characters: ${ciTaskEnText.match(/[\u4e00-\u9fff].*/)?.[0]}`,
+      );
+      assert.match(ciTaskEnText, /GitHub CI · Checks \(main@abc1234 · failure\)/);
+      assert.match(ciTaskEnText, /Checks CI auto · v1/);
+      assert.match(ciTaskEnText, new RegExp(autoCiRule.id));
+      assert.match(ciTaskEnText, /Repair failing unit tests/);
+      assert.match(ciTaskEnText, /unit-tests \(failure\)/);
+      assert.match(ciTaskEnText, /Issue #301/);
+      assert.match(ciTaskEnText, /PR #91/);
+      assert(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+      );
+      await page.screenshot({
+        path: resolve(artifacts, `maintenance-auto-ci-task-en-${width}.png`),
+        fullPage: true,
+      });
+
+      // Switch back to zh-CN and verify linked Issue Task view as well.
+      await choosePreference(page, 'language', 'zh-CN');
+      await page.goto(`${origin}/?maintenance-auto-issue-task=${width}#/p/${autoProject.id}/tasks/${issueTask.id}`);
       await page.getByRole('heading', { name: 'Auto fix installation docs', exact: true }).waitFor();
       await page.getByText('正在加载面板…').waitFor({ state: 'hidden' });
       const taskPageText = await page.locator('main').innerText();

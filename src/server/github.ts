@@ -4,6 +4,8 @@ import {
   findMaintenanceReply,
   maintenanceReplyBinding,
   readMaintenanceCandidates,
+  readMaintenanceCiFreshness,
+  type MaintenanceCiSnapshot,
 } from './maintenance-github.ts';
 import {
   resolveActor,
@@ -30,6 +32,7 @@ import type {
 } from '../shared/types.ts';
 import {
   expectedTaskBranch,
+  maintenanceCiProvenance,
   pullRequestBody,
   pullRequestTitle,
   pullRequestRequirements,
@@ -213,6 +216,8 @@ export class GitHub {
   private statusFields = new Map<string, { id: string; options: { id: string; name: string }[] }>();
   /** Last option this host wrote per Project item, so unchanged stages cost no API call. */
   private writtenStatus = new Map<string, string>();
+  /** Latest default-branch CI snapshot captured by readMaintenanceCandidates per repository. */
+  private maintenanceCiSnapshots = new Map<string, MaintenanceCiSnapshot>();
   constructor(private store: Store) {}
   /**
    * Process boundary for every `gh` invocation. Tests replace this one method with a local fake
@@ -260,7 +265,18 @@ export class GitHub {
     return readIssues(this.api.bind(this), this.intakePage.bind(this), repo, since);
   }
   async readMaintenanceCandidates(repo: Repo, kinds: Set<'issue' | 'ci'>) {
-    return readMaintenanceCandidates(this.intakePage.bind(this), repo, kinds);
+    this.maintenanceCiSnapshots.delete(repo.id);
+    return readMaintenanceCandidates(this.intakePage.bind(this), repo, kinds, (snapshot) => {
+      this.maintenanceCiSnapshots.set(repo.id, snapshot);
+    });
+  }
+  consumeMaintenanceCiSnapshot(repoId: string): MaintenanceCiSnapshot | undefined {
+    const snapshot = this.maintenanceCiSnapshots.get(repoId);
+    this.maintenanceCiSnapshots.delete(repoId);
+    return snapshot;
+  }
+  async readMaintenanceCiFreshness(repo: Repo, ci: { workflowId: number; branch: string }) {
+    return readMaintenanceCiFreshness(this.intakePage.bind(this), repo, ci);
   }
   async deliverMaintenanceReply(reply: MaintenanceReply, assertAllowed: () => void) {
     const repo = this.store.repo(reply.repoId);
@@ -668,6 +684,10 @@ export class GitHub {
       return this.readImportedIssue(task);
     }
     this.store.assertTaskExecutable(task.id);
+    if (task.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+        taskId: task.id,
+      });
     const repo = this.store.repo(task.repoId);
     this.authorize(repo);
     await this.setupProject(repo);
@@ -707,6 +727,11 @@ export class GitHub {
       },
       () => {
         this.store.assertTaskExecutable(task.id);
+        const live = this.store.task(task.id);
+        if (live.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(live.maintenanceOrigin, 'external_write', {
+            taskId: live.id,
+          });
         return this.api(`repos/${repo.github}/issues`, 'POST', {
           title: task.title,
           body,
@@ -1236,6 +1261,10 @@ export class GitHub {
       return this.readImportedIssue(task);
     }
     this.store.assertTaskExecutable(task.id);
+    if (task.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+        taskId: task.id,
+      });
     const repo = this.store.repo(task.repoId);
     this.authorize(repo);
     const endpoint = `repos/${repo.github}/issues/${task.issue}`;
@@ -1249,6 +1278,11 @@ export class GitHub {
       },
       () => {
         this.store.assertTaskExecutable(task.id);
+        const live = this.store.task(task.id);
+        if (live.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(live.maintenanceOrigin, 'external_write', {
+            taskId: live.id,
+          });
         return this.api(endpoint, 'PATCH', { body });
       },
     );
@@ -1263,8 +1297,9 @@ export class GitHub {
       const dependency = this.store.task(key);
       return `- ${dependency.issueUrl ?? dependency.title}`;
     });
+    const ciProvenance = maintenanceCiProvenance(task);
     return externalValue(
-      `<!-- phantom-task:${task.id} -->\n## What to build\n${task.spec}\n\n## Acceptance criteria\n${task.acceptance.map((x) => `- [${completed ? 'x' : ' '}] ${x}`).join('\n')}\n\n## Blocked by\n${deps.join('\n') || 'None (can start immediately)'}\n`,
+      `<!-- phantom-task:${task.id} -->\n## What to build\n${task.spec}\n\n## Acceptance criteria\n${task.acceptance.map((x) => `- [${completed ? 'x' : ' '}] ${x}`).join('\n')}${ciProvenance ? `\n\n${ciProvenance}` : ''}\n\n## Blocked by\n${deps.join('\n') || 'None (can start immediately)'}\n`,
     ) as string;
   }
   private async readImportedIssue(task: Task) {
@@ -1371,6 +1406,10 @@ export class GitHub {
     }
     const repo = this.store.repo(task.repoId);
     this.authorize(repo);
+    if (task.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+        taskId: task.id,
+      });
     if (!task.issue || !task.issueBody?.startsWith(`<!-- phantom-task:${task.id} -->`))
       throw new Fault('Issue 缺少 Phantom 正文归属记录，需要 PM 核对', 409);
     const endpoint = `repos/${repo.github}/issues/${task.issue}`;
@@ -1392,6 +1431,11 @@ export class GitHub {
         return issue.body === body && issue.state === 'closed' ? issue : undefined;
       },
       async () => {
+        const live = this.store.task(task.id);
+        if (live.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(live.maintenanceOrigin, 'external_write', {
+            taskId: live.id,
+          });
         const issue = await this.api(endpoint, 'PATCH', {
           body,
           state: 'closed',

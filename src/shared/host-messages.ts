@@ -37,7 +37,26 @@ export type HostMessageCode =
   | 'delivery_self_current'
   | 'delivery_self_pending'
   | 'delivery_self_pending_service'
-  | 'delivery_self_unknown';
+  | 'delivery_self_unknown'
+  | 'maintenance_project_missing'
+  | 'maintenance_admission_paused'
+  | 'maintenance_repo_missing'
+  | 'maintenance_repo_unauthorized'
+  | 'maintenance_binding_invalid'
+  | 'maintenance_self_generated'
+  | 'maintenance_rule_missing'
+  | 'maintenance_rule_downgraded'
+  | 'maintenance_rule_changed'
+  | 'maintenance_rule_version_stale'
+  | 'maintenance_observation_ineligible'
+  | 'maintenance_competing_work'
+  | 'maintenance_competing_assessment'
+  | 'maintenance_explicit_intake_owns'
+  | 'maintenance_rule_selector_changed'
+  | 'maintenance_rule_age_narrowed'
+  | 'maintenance_rule_scope_changed'
+  | 'maintenance_ci_head_moved'
+  | 'maintenance_ci_superseded';
 
 export type HostMessageParams = Record<string, string | number | boolean | null | undefined> & {
   status?: number;
@@ -95,6 +114,25 @@ const templates: Record<HostLocale, Partial<Record<HostMessageCode, string>>> = 
       '「{title}」的代码已完成。当前应用尚未包含这次更新。\n{reference}\n\n将 {source} 更新到这次交付版本后，通过现有服务入口更新：\n{update}',
     delivery_self_unknown:
       '「{title}」的代码已完成。当前应用是否已包含这次更新尚未确认。\n{reference}{preview}',
+    maintenance_project_missing: '项目不存在',
+    maintenance_admission_paused: '团队已暂停接收工作',
+    maintenance_repo_missing: '仓库不存在',
+    maintenance_repo_unauthorized: '仓库尚未授权外部写入',
+    maintenance_binding_invalid: '维护规则授权证据不完整或绑定不一致',
+    maintenance_self_generated: '宿主自身活动不允许自动循环维护',
+    maintenance_rule_missing: '维护规则不存在',
+    maintenance_rule_downgraded: '维护规则已不再处于自动模式，停止沿旧授权继续',
+    maintenance_rule_changed: '维护规则候选类型已变化，停止沿旧授权继续',
+    maintenance_rule_version_stale: '维护规则已更新，旧版本判断已失效',
+    maintenance_observation_ineligible: '该候选未满足维护规则接纳条件',
+    maintenance_competing_work: '该候选已存在关联工作，不重复创建',
+    maintenance_competing_assessment: '该候选已有进行中的维护评估',
+    maintenance_explicit_intake_owns: '该候选已由显式接收入口接管',
+    maintenance_rule_selector_changed: '维护规则匹配条件已变化，停止沿旧授权继续',
+    maintenance_rule_age_narrowed: '维护规则等待时长条件已收紧，停止沿旧授权继续',
+    maintenance_rule_scope_changed: '维护规则允许范围已变化，停止沿旧授权继续',
+    maintenance_ci_head_moved: '默认分支已推进到新提交，停止过时的自动修复',
+    maintenance_ci_superseded: '默认分支工作流已恢复通过或由新运行替代，停止过时的自动修复',
   },
   en: {
     bad_request: 'Invalid request',
@@ -141,6 +179,26 @@ const templates: Record<HostLocale, Partial<Record<HostMessageCode, string>>> = 
     delivery_self_unknown:
       'Code for “{title}” is complete. ' +
       'Whether the running application includes this update is unconfirmed.\n{reference}{preview}',
+    maintenance_project_missing: 'Project not found',
+    maintenance_admission_paused: 'Team admission is paused',
+    maintenance_repo_missing: 'Repository not found',
+    maintenance_repo_unauthorized: 'Repository is not authorized for external writes',
+    maintenance_binding_invalid: 'Maintenance rule authorization evidence is incomplete or mismatched',
+    maintenance_self_generated: 'Host-generated activity is excluded from automatic maintenance loops',
+    maintenance_rule_missing: 'Maintenance rule not found',
+    maintenance_rule_downgraded: 'Maintenance rule is no longer in auto mode; continuation stopped',
+    maintenance_rule_changed: 'Maintenance rule candidate kind changed; continuation stopped',
+    maintenance_rule_version_stale: 'Maintenance rule was updated; stale rule-version judgment held',
+    maintenance_observation_ineligible: 'Candidate does not satisfy maintenance rule admission conditions',
+    maintenance_competing_work: 'Candidate already has linked work; no duplicate created',
+    maintenance_competing_assessment: 'Candidate already has an active maintenance assessment',
+    maintenance_explicit_intake_owns: 'Candidate is already owned by explicit intake',
+    maintenance_rule_selector_changed: 'Maintenance rule selector changed; continuation stopped',
+    maintenance_rule_age_narrowed: 'Maintenance rule minimum inactivity narrowed; continuation stopped',
+    maintenance_rule_scope_changed: 'Maintenance rule allowed scope changed; continuation stopped',
+    maintenance_ci_head_moved: 'Default branch moved to a newer commit; stale CI repair held',
+    maintenance_ci_superseded:
+      'Default-branch workflow already passed or has a newer run; stale CI repair held',
   },
 };
 

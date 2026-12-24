@@ -23,6 +23,8 @@ export function eventText(event: Event, copy: ReturnType<typeof createLocale>) {
     const action = event.control?.action ?? /^任务 (pause|resume|cancel)$/.exec(event.message)?.[1];
     if (action === 'pause' || action === 'resume' || action === 'cancel')
       return t(controls[action]);
+    if (event.message.startsWith('任务已准备：'))
+      return `${t('flow.created')} · ${event.message.slice('任务已准备：'.length)}`;
   }
   const [role, status] = event.message.split(' ');
   if (

@@ -86,10 +86,37 @@ export function commitMessage(task: Pick<Task, 'id' | 'title' | 'issue'> & Engin
   return `${subject}\n\nTask: ${task.id}${issue}`;
 }
 
+/** Deterministic CI provenance block shared by tracking Issues and no-Issue PRs. */
+export function maintenanceCiProvenance(
+  task: Partial<Pick<Task, 'maintenanceOrigin'>>,
+): string {
+  const origin = task.maintenanceOrigin;
+  if (origin?.kind !== 'ci' || !origin.ci) return '';
+  const { ci } = origin;
+  const lines = [
+    '## CI maintenance provenance',
+    `- Workflow: ${ci.workflowName} (#${ci.workflowId})`,
+    `- Run: #${ci.runId} (attempt ${ci.runAttempt}) — ${ci.conclusion}`,
+    `- Run URL: ${ci.url}`,
+    `- Default branch: ${ci.branch}`,
+    `- Checked commit: ${ci.headSha}`,
+    `- Maintenance rule: ${origin.ruleName} v${origin.policyVersion} (${origin.authorizationVersionId})`,
+    `- Permitted repair scope: ${origin.scope}`,
+  ];
+  if (ci.failedJobs?.length) {
+    lines.push('- Failed jobs:');
+    for (const job of ci.failedJobs) {
+      lines.push(`  - ${job.name} (${job.conclusion})${job.url ? `: ${job.url}` : ''}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 /** Host-owned requirements stay editable independently of the author's surrounding PR body. */
 export function pullRequestRequirements(
-  task: Pick<Task, 'id' | 'spec'> & Partial<Pick<Task, 'acceptance'>>,
+  task: Pick<Task, 'id' | 'spec'> & Partial<Pick<Task, 'acceptance' | 'maintenanceOrigin'>>,
 ) {
+  const ciProvenance = maintenanceCiProvenance(task);
   return [
     `<!-- phantom-requirements:${task.id} -->`,
     '## Requirements',
@@ -97,13 +124,14 @@ export function pullRequestRequirements(
     '',
     '## Acceptance criteria',
     ...(task.acceptance ?? []).map((item) => `- ${item}`),
+    ...(ciProvenance ? ['', ciProvenance] : []),
     `<!-- /phantom-requirements:${task.id} -->`,
   ].join('\n');
 }
 
 export function pullRequestBody(
   task: Pick<Task, 'id' | 'title' | 'issue' | 'spec' | 'tests'> &
-    Partial<Pick<Task, 'acceptance'>> &
+    Partial<Pick<Task, 'acceptance' | 'maintenanceOrigin'>> &
     EngineeringFields,
 ) {
   const marker = `<!-- phantom-task:${task.id} -->`;

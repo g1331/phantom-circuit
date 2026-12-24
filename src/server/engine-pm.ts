@@ -546,7 +546,7 @@ Permitted scope (written by user — DO NOT exceed this scope): ${JSON.stringify
 ${
   source.maintenanceOrigin.kind === 'issue'
     ? 'At most ONE independently deliverable Task in the admitted repository, bound to the ORIGINAL Issue. Never create another Issue or rewrite its body.'
-    : 'At most ONE independently deliverable repair Task in the admitted repository for this default-branch CI failure.'
+    : 'At most ONE independently deliverable repair Task in the admitted repository for this default-branch CI failure. Follow the repository Issue registration policy: by default a tracking Issue with CI provenance will be created, or pass registrationDecision { mode: "none", basis: "team", quote, section } only if the adopted team instructions explicitly disable new Issue creation.'
 }
 First verify whether this candidate fits strictly within the rule's written Permitted scope.
 If it falls outside the Permitted scope or needs no repository change, explicitly call record_no_action with a clear explanation; ending the turn alone is not a decision.
