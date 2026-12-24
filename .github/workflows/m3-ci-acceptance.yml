@@ -1,0 +1,24 @@
+name: M3 isolated CI acceptance
+on:
+  push:
+    branches: [acceptance/m3-ci-repair]
+  pull_request:
+    branches: [acceptance/m3-ci-repair]
+permissions:
+  contents: read
+jobs:
+  validate:
+    name: m3-ci-real-acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scoped M3 CI acceptance doc
+        run: |
+          test -s docs/m3-ci-acceptance.md
+          grep -q '^# ' docs/m3-ci-acceptance.md
+          lines=$(wc -l < docs/m3-ci-acceptance.md)
+          test "$lines" -le 20
+          grep -Fq 'Default-branch CI repair merges verified fixes.' docs/m3-ci-acceptance.md || {
+            echo 'CI validation failed: add the exact sentence "Default-branch CI repair merges verified fixes." to docs/m3-ci-acceptance.md.'
+            exit 1
+          }
