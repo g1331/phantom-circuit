@@ -24,6 +24,7 @@ import {
   ROLE_ALLOWED_TOOLS,
   type EngineHost,
 } from './engine-helpers.ts';
+import { applyAuthorityHold, canHostAutoRecoverTask } from './control-plane.ts';
 
 export async function evaluateFeedback(host: EngineHost, task: Task) {
   const inbox = new FollowUps(host.store);
@@ -351,54 +352,13 @@ export async function runOncall(host: EngineHost, run: Run, incidentId: string) 
       if (!settled) throw new Fault('开发未给出验证失败的处置', 409);
     });
   } catch (error) {
-    const current = host.store.task(task.id);
-    const latestRun = host.store.get('run', run.id);
-    const maintenanceCheck = current.maintenanceOrigin
-      ? host.store.revalidateMaintenanceAuthority(current.maintenanceOrigin, 'continue', {
-          taskId: current.id,
-        })
-      : undefined;
-    const maintenanceHold =
-      (error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_')) ||
-      (maintenanceCheck !== undefined && !maintenanceCheck.ok);
-    if (
-      host.stopping ||
-      externalDevelopmentHeld(current) ||
-      current.pausedByUser ||
-      ['done', 'cancelled'].includes(current.stage) ||
-      latestRun?.status === 'paused' ||
-      latestRun?.status === 'interrupted'
-    )
-      return;
-    if (maintenanceHold) {
-      const code =
-        error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
-          ? error.descriptor.code
-          : maintenanceCheck && !maintenanceCheck.ok
-            ? maintenanceCheck.code
-            : 'maintenance_authority_invalid';
-      if (code === 'maintenance_admission_paused') return;
-      if (current.control === 'active') {
-        const detail =
-          error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
-            ? error.message
-            : maintenanceCheck && !maintenanceCheck.ok
-              ? maintenanceCheck.reason
-              : host.pauseReason(error);
-        host.store.updateTaskControl(
-          current.id,
-          {
-            control: 'paused',
-            pausedByUser: false,
-            blocked: detail,
-            blockedDescriptor: { code, detail },
-          },
-          'pause',
-          { source: 'host', reason: 'maintenance_authority_invalid' },
-        );
-      }
-      return;
-    }
+    const hold = applyAuthorityHold(host.store, host, task, {
+      error,
+      phase: 'continue',
+      run,
+      reason: 'maintenance_authority_invalid',
+    });
+    if (hold.handled) return;
     await host.handoffValidation(run, incidentId, `验证失败处理中断：${redact(String(error))}`);
     return;
   }
@@ -457,13 +417,7 @@ export async function handoffValidation(
   // Shutdown retains an interrupted Run for phase recovery. User controls remain authoritative.
   if (
     host.stopping ||
-    externalDevelopmentHeld(task) ||
-    task.pausedByUser ||
-    ['done', 'cancelled'].includes(task.stage) ||
-    (task.maintenanceOrigin &&
-      !host.store.revalidateMaintenanceAuthority(task.maintenanceOrigin, 'continue', {
-        taskId: task.id,
-      }).ok)
+    !canHostAutoRecoverTask(host.store, task, { source: 'host', reason: 'validation_recovery' })
   )
     return;
   const incident = host.store.get('incident', incidentId);
@@ -485,13 +439,7 @@ export function recoverValidationFailures(host: EngineHost) {
     if (incident.taskId) {
       const task = host.store.task(incident.taskId);
       if (
-        externalDevelopmentHeld(task) ||
-        task.pausedByUser ||
-        ['done', 'cancelled'].includes(task.stage) ||
-        (task.maintenanceOrigin &&
-          !host.store.revalidateMaintenanceAuthority(task.maintenanceOrigin, 'continue', {
-            taskId: task.id,
-          }).ok)
+        !canHostAutoRecoverTask(host.store, task, { source: 'host', reason: 'validation_recovery' })
       )
         continue;
     }

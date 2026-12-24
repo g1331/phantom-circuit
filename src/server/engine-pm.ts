@@ -28,6 +28,7 @@ import {
   ROLE_ALLOWED_TOOLS,
   type EngineHost,
 } from './engine-helpers.ts';
+import { assertMessageAuthority } from './control-plane.ts';
 
 export function requestProductClarification(
   host: EngineHost,
@@ -108,17 +109,12 @@ export async function pmTurn(
   let run = existingRun;
   let draft!: Message;
   try {
-    if (source?.origin) {
-      host.store.sourceAuthority(source.id, projectId, task?.repoId);
-      if (host.store.project(projectId).admissionPaused) throw new Fault('团队已暂停接收工作', 409);
-    }
-    if (source?.maintenanceOrigin) {
-      host.store.sourceAuthority(source.id, projectId, task?.repoId);
-      host.store.assertMaintenanceAuthority(
-        source.maintenanceOrigin,
-        task ? 'continue' : 'assess',
-        { taskId: task?.id, sourceMessageId: source.id },
-      );
+    if (source?.origin || source?.maintenanceOrigin) {
+      assertMessageAuthority(host.store, source, task ? 'continue' : 'assess', {
+        projectId,
+        repoId: task?.repoId,
+        taskId: task?.id,
+      });
     }
     run =
       existingRun ??
@@ -238,18 +234,11 @@ export async function pmTurn(
         const handler = async (name: string, args: unknown) => {
           if (name === RECALL_TOOL) return readProjectRecords(host.store, projectId, args);
           const currentSource = effectiveSource();
-          if (currentSource?.origin) {
-            host.store.sourceAuthority(currentSource.id, projectId);
-            if (host.store.project(projectId).admissionPaused)
-              throw new Fault('团队已暂停接收工作', 409);
-          }
-          if (currentSource?.maintenanceOrigin) {
-            host.store.sourceAuthority(currentSource.id, projectId);
-            host.store.assertMaintenanceAuthority(
-              currentSource.maintenanceOrigin,
-              task ? 'continue' : 'assess',
-              { taskId: task?.id, sourceMessageId: currentSource.id },
-            );
+          if (currentSource?.origin || currentSource?.maintenanceOrigin) {
+            assertMessageAuthority(host.store, currentSource, task ? 'continue' : 'assess', {
+              projectId,
+              taskId: task?.id,
+            });
           }
           const scopedTask = (taskId: string) =>
             currentSource?.origin || currentSource?.maintenanceOrigin

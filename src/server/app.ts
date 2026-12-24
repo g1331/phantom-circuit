@@ -46,6 +46,8 @@ import {
 } from './schemas.ts';
 import { runtimePath } from './runtime-paths.ts';
 import { taskTiming } from '../shared/run-timing.ts';
+import { controlPlaneQuerySchema } from '../shared/control-plane.ts';
+import { buildControlPlaneSnapshot } from './control-plane.ts';
 
 type RuntimeEngineContract = Engine & {
   answerClarification(
@@ -315,6 +317,11 @@ export function createApp(
       .strict()
       .parse(req.query);
     return engine.intake.workflow(id, query.before, query.limit);
+  });
+  app.get('/api/projects/:id/control-plane', async (req) => {
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const query = controlPlaneQuerySchema.parse(req.query);
+    return buildControlPlaneSnapshot(store, id, query);
   });
   app.get('/api/projects/:id/workflow/inputs', async (req) => {
     const { id } = z.object({ id: z.string() }).parse(req.params);
