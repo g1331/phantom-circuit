@@ -243,6 +243,16 @@ export function schedulingSnapshot(ctx: StoreContext) {
           )
             reasons.push({ code: 'blocked', detail: '外部请求判断未完成或团队暂停' });
         }
+        if (task.maintenanceOrigin) {
+          const source = ctx.get('message', task.sourceMessageId);
+          const observation = ctx.get('maintenanceObservation', task.maintenanceOrigin.observationId);
+          const check = ctx.revalidateMaintenanceAuthority(task.maintenanceOrigin, 'continue', {
+            taskId: task.id,
+          });
+          if (!check.ok) reasons.push({ code: 'blocked', detail: check.reason });
+          else if (source?.status !== 'completed' || observation?.execution !== 'accepted')
+            reasons.push({ code: 'blocked', detail: '维护规则评估尚未完成' });
+        }
         if (attention.paused) reasons.push({ code: 'paused' });
         if (attention.blocked) reasons.push({ code: 'blocked', detail: attention.blocked });
         if (
@@ -364,6 +374,31 @@ export function assertTaskExecutable(ctx: StoreContext, key: string) {
     if (authority.external.assessment.disposition.status !== 'accepted')
       throw new Fault('外部请求等待判断或范围决定', 409);
     if (ctx.project(task.projectId).admissionPaused) throw new Fault('团队已暂停接收工作', 409);
+  }
+  if (task.maintenanceOrigin) {
+    const authority = ctx.sourceAuthority(task.sourceMessageId, task.projectId, task.repoId);
+    const maintenance = authority.maintenance;
+    if (
+      !maintenance ||
+      maintenance.auth.observationId !== task.maintenanceOrigin.observationId ||
+      maintenance.auth.authorizationVersionId !== task.maintenanceOrigin.authorizationVersionId ||
+      maintenance.auth.candidateId !== task.maintenanceOrigin.candidateId
+    )
+      throw new Fault('维护任务授权绑定不一致', 409);
+    if (task.maintenanceOrigin.kind === 'issue') {
+      const issue = task.maintenanceOrigin.issue;
+      if (
+        !issue ||
+        task.issue !== issue.number ||
+        task.issueNodeId !== issue.nodeId ||
+        task.issueDatabaseId !== issue.databaseId ||
+        task.issueUrl !== issue.url
+      )
+        throw new Fault('维护任务原 Issue 绑定不一致', 409);
+    }
+    if (maintenance.observation.execution !== 'accepted')
+      throw new Fault('维护评估等待判断或范围决定', 409);
+    ctx.assertMaintenanceAuthority(task.maintenanceOrigin, 'continue', { taskId: task.id });
   }
   if (externalDevelopmentHeld(task)) {
     const completed = task.completion?.source === 'external';

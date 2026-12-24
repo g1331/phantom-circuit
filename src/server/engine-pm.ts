@@ -75,7 +75,11 @@ export function pmTrigger(
     eventId,
     details: {
       source,
-      summary: message?.origin ? `${message.origin.url} · ${message.origin.actor.login}` : summary,
+      summary: message?.origin
+        ? `${message.origin.url} · ${message.origin.actor.login}`
+        : message?.maintenanceOrigin
+          ? `${message.maintenanceOrigin.ruleName} v${message.maintenanceOrigin.policyVersion} · ${message.maintenanceOrigin.url}`
+          : summary,
     },
   });
   host.store.activity(run, 'prepare', {
@@ -97,30 +101,49 @@ export async function pmTurn(
   existingRun?: Run,
   coordinatingOwnerRunId?: string,
 ): Promise<string> {
-  source ??= task?.issueOrigin ? host.store.get('message', task.sourceMessageId) : undefined;
-  if (source?.origin) {
-    host.store.sourceAuthority(source.id, projectId, task?.repoId);
-    if (host.store.project(projectId).admissionPaused) throw new Fault('团队已暂停接收工作', 409);
-  }
-  const run =
-    existingRun ??
-    host.store.run('pm', projectId, 'pm', task, {
-      sourceMessageId: source?.id,
-      ...(recoveryItemId ? { recoveryItemId } : {}),
+  source ??=
+    task?.issueOrigin || task?.maintenanceOrigin
+      ? host.store.get('message', task.sourceMessageId)
+      : undefined;
+  let run = existingRun;
+  let draft!: Message;
+  try {
+    if (source?.origin) {
+      host.store.sourceAuthority(source.id, projectId, task?.repoId);
+      if (host.store.project(projectId).admissionPaused) throw new Fault('团队已暂停接收工作', 409);
+    }
+    if (source?.maintenanceOrigin) {
+      host.store.sourceAuthority(source.id, projectId, task?.repoId);
+      host.store.assertMaintenanceAuthority(
+        source.maintenanceOrigin,
+        task ? 'continue' : 'assess',
+        { taskId: task?.id, sourceMessageId: source.id },
+      );
+    }
+    run =
+      existingRun ??
+      host.store.run('pm', projectId, 'pm', task, {
+        sourceMessageId: source?.id,
+        ...(recoveryItemId ? { recoveryItemId } : {}),
+      });
+    const recoveryDraftId = recoveryItemId
+      ? host.store.get('recovery', recoveryItemId)?.draftId
+      : undefined;
+    if (source && ['steer_queued', 'steer_recovering'].includes(source.descriptor?.code ?? ''))
+      host.store.updateMessage(source.id, { runId: run.id, sourceMessageId: source.id });
+    draft = host.store.assistantDraft(projectId, run.id, recoveryDraftId ?? run.id);
+    host.store.updateMessage(draft.id, {
+      runId: run.id,
+      status: 'running',
+      draftStatus: 'running',
+      ...(source?.id ? { sourceMessageId: source.id } : {}),
     });
-  const recoveryDraftId = recoveryItemId
-    ? host.store.get('recovery', recoveryItemId)?.draftId
-    : undefined;
-  if (source && ['steer_queued', 'steer_recovering'].includes(source.descriptor?.code ?? ''))
-    host.store.updateMessage(source.id, { runId: run.id, sourceMessageId: source.id });
-  const draft = host.store.assistantDraft(projectId, run.id, recoveryDraftId ?? run.id);
-  host.store.updateMessage(draft.id, {
-    runId: run.id,
-    status: 'running',
-    draftStatus: 'running',
-    ...(source?.id ? { sourceMessageId: source.id } : {}),
-  });
-  pmTrigger(host, run, trigger, source, content);
+    pmTrigger(host, run, trigger, source, content);
+  } catch (error) {
+    if (run && ['running', 'waiting'].includes(host.store.get('run', run.id)?.status ?? ''))
+      host.store.finishRun(run.id, 'failed', redact(String(error)));
+    throw error;
+  }
   let draftText = draft.content;
   let draftTimer: NodeJS.Timeout | undefined;
   return host
@@ -132,12 +155,12 @@ export async function pmTurn(
         await mkdir(cwd, { recursive: true });
         const tools: ToolSpec[] = [
           recallTool,
-          ...(source?.origin
+          ...(source?.origin || source?.maintenanceOrigin
             ? [
                 {
                   name: 'record_no_action',
                   description:
-                    'Record an explicit no-action judgment for this external request. Give a usable original-Issue answer; only use when no Task is needed.',
+                    'Record an explicit no-action judgment for this external request or maintenance candidate. Only use when no Task is needed or the candidate falls outside permitted scope.',
                   inputSchema: jsonSchema(
                     z.object({ reason: z.string().trim().min(1).max(10000) }).strict(),
                   ),
@@ -220,8 +243,16 @@ export async function pmTurn(
             if (host.store.project(projectId).admissionPaused)
               throw new Fault('团队已暂停接收工作', 409);
           }
+          if (currentSource?.maintenanceOrigin) {
+            host.store.sourceAuthority(currentSource.id, projectId);
+            host.store.assertMaintenanceAuthority(
+              currentSource.maintenanceOrigin,
+              task ? 'continue' : 'assess',
+              { taskId: task?.id, sourceMessageId: currentSource.id },
+            );
+          }
           const scopedTask = (taskId: string) =>
-            currentSource?.origin
+            currentSource?.origin || currentSource?.maintenanceOrigin
               ? host.store.sourceTask(currentSource.id, projectId, taskId)
               : host.store.task(taskId);
           if (name === 'record_no_action') {
@@ -229,8 +260,10 @@ export async function pmTurn(
               .object({ reason: z.string().trim().min(1).max(10000) })
               .strict()
               .parse(args);
-            if (!currentSource?.origin) throw new Fault('此决定仅适用于外部来源', 403);
-            return host.intake.noAction(currentSource.id, input.reason);
+            if (currentSource?.origin) return host.intake.noAction(currentSource.id, input.reason);
+            if (currentSource?.maintenanceOrigin)
+              return host.maintenance.noAction(currentSource.id, input.reason);
+            throw new Fault('此决定仅适用于外部来源', 403);
           }
           if (name === 'set_task_priority')
             return host.store.setTaskPriority(projectId, args, {
@@ -370,7 +403,7 @@ export async function pmTurn(
           }
           if (name === 'resolve_incident') {
             const input = resolveIncidentInput.parse(args);
-            if (currentSource?.origin) {
+            if (currentSource?.origin || currentSource?.maintenanceOrigin) {
               const incident = host.store.get('incident', input.incidentId);
               if (!incident?.taskId) throw new Fault('外部来源不能处理无关的团队问题', 403);
               scopedTask(incident.taskId);
@@ -383,7 +416,7 @@ export async function pmTurn(
           }
           if (name === 'record_domain_document') {
             const input = documentInput.parse(args);
-            if (currentSource?.origin)
+            if (currentSource?.origin || currentSource?.maintenanceOrigin)
               host.store.sourceAuthority(currentSource.id, projectId, input.repoId);
             return host.store.recordDocument(projectId, input);
           }
@@ -412,7 +445,7 @@ export async function pmTurn(
           }
           if (name === 'configure_repository') {
             const input = configureInput.parse(args);
-            if (currentSource?.origin)
+            if (currentSource?.origin || currentSource?.maintenanceOrigin)
               host.store.sourceAuthority(currentSource.id, projectId, input.repoId);
             if (host.store.repo(input.repoId).projectId !== projectId)
               throw new Fault('跨项目操作被拒绝', 403);
@@ -493,7 +526,33 @@ If no Task is needed, explicitly record_no_action with the usable answer;
 ending the turn alone is not a decision. Later Issue edits are context only,
 not new authorization.
 `
-          : '';
+          : source?.maintenanceOrigin
+            ? `Proactive maintenance candidate admitted by a user-written maintenance rule. This is NOT a local Web user.
+Authorization basis: ${JSON.stringify({
+                ruleId: source.maintenanceOrigin.ruleId,
+                ruleName: source.maintenanceOrigin.ruleName,
+                policyVersion: source.maintenanceOrigin.policyVersion,
+                authorizationVersionId: source.maintenanceOrigin.authorizationVersionId,
+                kind: source.maintenanceOrigin.kind,
+                repoId: source.maintenanceOrigin.repoId,
+                selector: source.maintenanceOrigin.selector,
+                scope: source.maintenanceOrigin.scope,
+                url: source.maintenanceOrigin.url,
+                actor: source.maintenanceOrigin.actor,
+                issue: source.maintenanceOrigin.issue,
+                ci: source.maintenanceOrigin.ci,
+              })}.
+Permitted scope (written by user — DO NOT exceed this scope): ${JSON.stringify(source.maintenanceOrigin.scope)}.
+${
+  source.maintenanceOrigin.kind === 'issue'
+    ? 'At most ONE independently deliverable Task in the admitted repository, bound to the ORIGINAL Issue. Never create another Issue or rewrite its body.'
+    : 'At most ONE independently deliverable repair Task in the admitted repository for this default-branch CI failure.'
+}
+First verify whether this candidate fits strictly within the rule's written Permitted scope.
+If it falls outside the Permitted scope or needs no repository change, explicitly call record_no_action with a clear explanation; ending the turn alone is not a decision.
+If several deliverables or a product choice are required, call request_clarification BEFORE create_task.
+`
+            : '';
         const prompt = `${externalContext}${pmContext(host.store, projectId)}\n${context}\n\nCurrent input intent: ${source?.intent ?? 'technical coordination (no new product scope)'}\n${task ? taskPrompt(task) : ''}\n\n${content}`;
         const imagePaths = source
           ? await new MessageImages(host.store, host.dataDir).paths(source)

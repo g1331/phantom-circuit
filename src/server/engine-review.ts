@@ -171,6 +171,20 @@ export function launchReview(
     host.store.settings().reviewLimit
   )
     return;
+  if (latest.maintenanceOrigin) {
+    const auth = host.store.revalidateMaintenanceAuthority(latest.maintenanceOrigin, 'continue', {
+      taskId: latest.id,
+    });
+    if (!auth.ok) {
+      host.block(
+        task.id,
+        auth.reason,
+        { source: 'host', reason: auth.code },
+        { code: auth.code, params: {}, detail: auth.reason },
+      );
+      return;
+    }
+  }
   const excludeModels = secondary
     ? revisionExcludedModels(host.store.list('run'), task, task.head, task.base)
     : undefined;
@@ -221,19 +235,75 @@ export function launchReview(
     }
     run = claimed;
   } catch (error) {
-    host.block(task.id, host.pauseReason(error));
-    void host.track(host.incidentForTask(task, error, `review:${axis}`));
+    const maintenanceHold =
+      error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_');
+    if (!host.store.task(task.id).pausedByUser) host.block(task.id, host.pauseReason(error));
+    if (!maintenanceHold) void host.track(host.incidentForTask(task, error, `review:${axis}`));
     host.mergeBusy.delete(marker);
     return;
   }
   void host.track(
     runReview(host, run, task, axis)
-      .catch(async (error) => {
-        host.block(task.id, host.pauseReason(error));
-        await host.incidentForRun(run, error, `review:${axis}`);
-      })
+      .catch((error) => handleReviewFailure(host, run, task, axis, error))
       .finally(() => host.mergeBusy.delete(marker)),
   );
+}
+
+export async function handleReviewFailure(
+  host: EngineHost,
+  run: Run,
+  task: Task,
+  axis: ReviewResult['axis'],
+  error: unknown,
+) {
+  const latestRun = host.store.get('run', run.id);
+  const current = host.store.task(task.id);
+  if (
+    host.stopping ||
+    ['done', 'cancelled'].includes(current.stage) ||
+    externalDevelopmentHeld(current)
+  )
+    return;
+  const maintenanceCheck = current.maintenanceOrigin
+    ? host.store.revalidateMaintenanceAuthority(current.maintenanceOrigin, 'continue', {
+        taskId: current.id,
+      })
+    : undefined;
+  const maintenanceHold =
+    (error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_')) ||
+    (maintenanceCheck !== undefined && !maintenanceCheck.ok);
+  if (current.pausedByUser) return;
+  if (maintenanceHold) {
+    if (current.control === 'active') {
+      const code =
+        error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
+          ? error.descriptor.code
+          : maintenanceCheck && !maintenanceCheck.ok
+            ? maintenanceCheck.code
+            : 'maintenance_authority_invalid';
+      const detail =
+        error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
+          ? error.message
+          : maintenanceCheck && !maintenanceCheck.ok
+            ? maintenanceCheck.reason
+            : host.pauseReason(error);
+      host.store.updateTaskControl(
+        current.id,
+        {
+          control: 'paused',
+          pausedByUser: false,
+          blocked: detail,
+          blockedDescriptor: { code, detail },
+        },
+        'pause',
+        { source: 'host', reason: 'maintenance_authority_invalid' },
+      );
+    }
+    return;
+  }
+  if (latestRun?.status === 'paused' || latestRun?.status === 'interrupted') return;
+  host.block(task.id, host.pauseReason(error));
+  await host.incidentForRun(run, error, `review:${axis}`);
 }
 
 export async function runReview(
@@ -425,9 +495,5 @@ export async function runReview(
           ? { secondaryReviewRequired: true }
           : {}),
       });
-    })
-    .catch(async (error) => {
-      await host.incidentForRun(run, error, `review:${axis}`);
-      throw error;
     });
 }

@@ -368,6 +368,24 @@ export function createApp(
       .parse(req.params);
     return engine.maintenance.detail(id, observationId);
   });
+  app.post('/api/repos/:id/maintenance/observations/:observationId/retry', async (req) => {
+    const { id, observationId } = z
+      .object({
+        id: z.string(),
+        observationId: z.string(),
+      })
+      .parse(req.params);
+    return engine.maintenance.retry(id, observationId);
+  });
+  app.post('/api/repos/:id/maintenance/observations/:observationId/reconcile-reply', async (req) => {
+    const { id, observationId } = z
+      .object({
+        id: z.string(),
+        observationId: z.string(),
+      })
+      .parse(req.params);
+    return engine.maintenance.reconcileReply(id, observationId);
+  });
   app.put('/api/repos/:id/intake', async (req) => {
     const { id } = z.object({ id: z.string() }).parse(req.params);
     return engine.intake.configure(id, req.body);

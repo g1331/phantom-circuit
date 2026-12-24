@@ -10,7 +10,7 @@ import {
   type WorkflowInputDetail,
 } from '../shared/intake.ts';
 import type { Message, Task } from '../shared/types.ts';
-import { isExternalDelivery } from '../shared/task-history.ts';
+import { hasImportedIssue, isExternalDelivery } from '../shared/task-history.ts';
 import { Fault, Store, id, now, redact } from './store.ts';
 import type { GitHub, ObservedIssue } from './github.ts';
 
@@ -130,7 +130,7 @@ export class Intake {
         .some(
           (task) =>
             task.repoId === source.repoId &&
-            !task.issueOrigin &&
+            !hasImportedIssue(task) &&
             (task.issue === issue.number ||
               task.issueNodeId === issue.nativeId ||
               task.issueDatabaseId === databaseId),

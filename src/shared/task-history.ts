@@ -1,7 +1,11 @@
 import type { Evidence, Incident, Task } from './types.ts';
 
+/** True when a Task binds an existing external GitHub Issue instead of creating a new one. */
+export const hasImportedIssue = (task: Task) =>
+  Boolean(task.issueOrigin || task.maintenanceOrigin?.kind === 'issue');
+
 export const issueFree = (task: Task) =>
-  task.issueRegistration?.mode === 'none' && !task.issue && !task.issueOrigin;
+  task.issueRegistration?.mode === 'none' && !task.issue && !hasImportedIssue(task);
 
 export function latestPerCommand(tests: Evidence[], head?: string) {
   const at = head ? tests.filter((evidence) => evidence.head === head) : tests;

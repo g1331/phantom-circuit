@@ -1,9 +1,11 @@
 # An event-driven development team with a visual workbench
 
-Status: M1, M2, and M3 rule management and observation are implemented and accepted through the
-host checks and live read-only observation evidence below, after independent implementation
-review. M3 automatic maintenance and M4 remain planned. Existing installations require an explicit
-update; source integration does not change a running service.
+Status: M1, M2, M3 rule management/observation, and M3 automatic Issue maintenance are implemented
+and verified through the host checks below (live isolated real-GitHub Issue acceptance evidence
+will be recorded in the M3 section upon isolated acceptance completion). M3 default-branch CI
+auto-repair (Issue #109) and M4 remain planned; CI rules in `auto` mode remain observation-only.
+Existing installations require an explicit update; source integration does not change a running
+service.
 
 The user wants Phantom Circuit to adopt the organizing principles of
 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4),
@@ -139,7 +141,9 @@ Sources combines receiving health with repository, sender, command, and cutoff c
 Settings groups model execution, team instructions, repositories, documents, and run history.
 Connected sources include Web requests, authorized GitHub Issues, and M2's repository-enabled
 feedback from bound Issues, PRs, reviews, and CI. Sources also contains M3 maintenance rules,
-version history and candidate observations; automatic execution remains planned.
+version history, candidate observations, linked work, authorization basis, and original-Issue reply
+status; automatic execution is enabled for `auto` Issue rules, while default-branch CI rules remain
+observation-only until Issue #109.
 
 Acceptance:
 
@@ -358,11 +362,74 @@ temporary Store/workspace instance against `g1331/phantom-circuit` with two obse
   and existing v1 observations; updating the Issue rule to v2 appended immutable history `[2, 1]`
   and recorded v2 observations with `"用户已暂停团队接收"` holds alongside historical v1 rows.
 
-#### Remaining automatic increment
+#### Automatic Issue maintenance increment (Issue #108)
 
-The following M3 direction and acceptance criteria remain authoritative. In particular,
-automatic Issue/CI implementation, repair delivery, one effective automatic work across
-interruption, and continuation-time authorization revalidation remain unimplemented.
+Issue rules saved in `auto` mode now execute through the existing `Store`, `Engine`, `Task`,
+`Run`, and `Operation` lifecycle without introducing a second work scheduler:
+
+- **Deterministic pre-filtering before model assessment**: `Maintenance.observe()` evaluates label
+  matching, minimum inactivity duration, verified human actor identity, remote node identity,
+  self-generated host-owned exclusions, competing Tasks/PRs/assessments, and explicit intake
+  ownership locally before queuing a coordinator assessment. Unmatched, bot, host-owned, and
+  explicit-intake Issues remain local observations with zero work and zero outbound writes.
+- **Scoped coordinator assessment & M2 lifecycle reuse**: Eligible `auto` Issue candidates enter
+  the existing coordinator (`pmQueue`) with their immutable `MaintenanceAuthorization` (`ruleId`,
+  `ruleName`, `policyVersion`, `authorizationVersionId`, `candidateKey`, `selector`, `scope`,
+  human actor, and original Issue identity). Out-of-scope Issues record a local `no_action`
+  disposition with zero unsolicited GitHub comments and suppress comment-only `updated_at` loops
+  for unchanged content under the same rule version. In-scope Issues create at most one Task
+  bound directly to the original Issue (`hasImportedIssue`), preserving its original body and
+  sender identity without creating a duplicate Issue, and run through M2 persistent ownership,
+  dynamic collaboration, validation, independent review, fixed-revision host merge, and
+  original-Issue closure (`{ state: 'closed', state_reason: 'completed' }`).
+- **Continuation-time authorization revalidation & pause safety**: `revalidateMaintenanceAuthority`
+  rechecks effective authorization at assessment (`assess`), Task creation (`create`),
+  execution/restart continuation (`continue`), and pending external writes (`external_write`:
+  publication, merge, completion closure, and original-Issue reply). Rule edits invalidate
+  in-flight assessments (`held_stale`) and abort obsolete runs immediately; rule downgrades to
+  `observe`/`off` or selector/age/scope narrowing halt active continuation and pending external
+  writes while preserving historical Tasks/evidence and never silently lifting a team admission
+  pause or individual user Task pause (`pausedByUser`).
+- **Original-Issue reply ledger & reconciliation**: Final delivery queues one `MaintenanceReply`
+  with a durable reply marker (`<!-- phantom-maintenance-reply:<id> -->`) delivered through the
+  existing Operation ledger (`maintenance-reply:<id>`). Uncertain remote responses remain held
+  without blind retries until remote comment reconciliation confirms absence or adopts an already
+  posted reply.
+- **Workbench traceability & shared `#109` seams**: At 1280 px and 390 px, Sources and linked Task
+  views expose the rule version, `authorizationVersionId`, permitted scope, linked Task & delivery
+  status, and original-Issue reply status (with explicit retry/reconcile actions). Issue `auto`
+  rules display active status while default-branch CI `auto` rules truthfully remain
+  observation-only (`AUTOMATIC_MAINTENANCE_KINDS = ['issue']`). `MaintenanceAuthorization`,
+  `revalidateMaintenanceAuthority` (`validateKindFreshness`), `MaintenanceReply`, and
+  `hasImportedIssue` preserve PR #116 no-Issue support so default-branch CI auto-repair (`#109`)
+  plugs into the same boundaries without refactoring.
+
+Live isolated Issue acceptance evidence: ran in an isolated temporary Store/workspace instance
+against `g1331/phantom-circuit` targeting `acceptance/m3-issue-auto` (preserving the user's
+running service, `C:\Users\admin\.phantom`, and `master`):
+
+- An `observe` rule (`ready-for-agent`) collected open Issues with zero Tasks, Runs, or outbound
+  GitHub Operations.
+- An `auto` rule (`m3-auto-acceptance`, v1 `8e9543d0-e199-4277-84e5-9640f40c656e`) admitted real
+  human-authored [Issue #121](https://github.com/g1331/phantom-circuit/issues/121) using real
+  Codex models (`pm`: `gpt-6.2-sol`, `dev`: `gpt-6.2-sol`, independent `review`: `gpt-6.2-astra`),
+  creating one Task bound directly to `#121` with its original authored body preserved and zero
+  duplicate Issue creation.
+- Implementation produced [PR #122](https://github.com/g1331/phantom-circuit/pull/122) at fixed
+  revision `ab866a426f0d88c032ce502166692843082d9c50`, passed local validation, real GitHub
+  Actions (`m3-issue-real-acceptance`), and independent fixed-revision review, and host
+  squash-merged into `acceptance/m3-issue-auto` (`7a517a97240d3ce6ff2c4199ff7b3a1d4e2f0140`),
+  closing `#121` as `completed` with exactly one confirmed original-Issue
+  [result reply](https://github.com/g1331/phantom-circuit/issues/121#issuecomment-8021416685).
+- Repeat refresh, Store/Engine restart, and downgrading the rule from `auto` v1 to `observe` v2
+  (history `[2, 1]`) retained historical observation-to-Task/reply traceability with zero
+  duplicate Tasks or replies.
+
+#### Remaining automatic CI increment (Issue #109)
+
+Default-branch CI automatic repair (`kind === 'ci'`, `mode === 'auto'`) remains planned for
+Issue #109; CI rules saved in `auto` mode remain observation-only with zero execution or outbound
+writes. The M3 direction and acceptance criteria below remain authoritative across both increments:
 
 Add versioned off, observe, and auto modes for inferred candidates. Observe is the default for
 new proactive configuration. Explicit admitted requests remain available in every mode. First

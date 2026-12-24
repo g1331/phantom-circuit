@@ -37,6 +37,11 @@
   margin-right: 8px;
 }
 
+.maintenance-observation .record-result {
+  display: inline-block;
+  white-space: nowrap;
+}
+
 .maintenance-observation time {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -55,6 +60,64 @@
 .maintenance-rule-form :is(input, select, textarea) {
   min-width: 0;
   max-width: 100%;
+}
+
+.maintenance-mode-note {
+  margin: 0;
+  font-size: 13px;
+}
+
+.maintenance-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+
+.maintenance-work-card {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+
+.maintenance-work-card h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.maintenance-dl {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.maintenance-dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.maintenance-dl dt {
+  color: var(--muted);
+}
+
+.maintenance-dl dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.maintenance-reply-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  font-size: 13px;
 }
 
 /* Work-scoped contributions and feedback. */

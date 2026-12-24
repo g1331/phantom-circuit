@@ -1,14 +1,19 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { SourceActor } from '../shared/intake.ts';
 import type { Repo } from '../shared/types.ts';
-import type { MaintenanceCandidate } from '../shared/maintenance.ts';
+import type { MaintenanceCandidate, MaintenanceReply } from '../shared/maintenance.ts';
+import { sourceCommentSchema } from './intake-github.ts';
 import { Fault, now } from './store.ts';
 
 type Read = (endpoint: string) => Promise<unknown>;
+type ApiRead = (endpoint: string, method?: string, body?: unknown) => Promise<unknown>;
+
 const actor = z.object({ id: z.number().int().positive(), login: z.string(), type: z.string() });
 const issue = z.object({
-  id: z.number(),
-  number: z.number(),
+  id: z.number().int().positive(),
+  node_id: z.string().min(1).optional(),
+  number: z.number().int().positive(),
   title: z.string(),
   body: z.string().nullable(),
   html_url: z.url(),
@@ -21,19 +26,27 @@ const issue = z.object({
   pull_request: z.unknown().optional(),
 });
 const run = z.object({
-  id: z.number(),
-  run_attempt: z.number(),
-  workflow_id: z.number(),
+  id: z.number().int().positive(),
+  run_attempt: z.number().int().positive(),
+  workflow_id: z.number().int().positive(),
   name: z.string(),
   html_url: z.url(),
   head_sha: z.string(),
   head_branch: z.string().nullable(),
+  event: z.string().optional(),
+  head_repository: z.object({ full_name: z.string() }).nullable().optional(),
   status: z.string(),
   conclusion: z.string().nullable(),
   created_at: z.iso.datetime(),
   updated_at: z.iso.datetime(),
   actor,
   pull_requests: z.array(z.object({ number: z.number() })),
+});
+
+const toSourceActor = (value: z.infer<typeof actor>): SourceActor => ({
+  id: value.id,
+  login: value.login,
+  kind: value.type === 'User' ? 'user' : value.type === 'Bot' ? 'bot' : 'unknown',
 });
 
 async function pages<T>(read: Read, endpoint: string, schema: z.ZodType<T[]>) {
@@ -85,7 +98,11 @@ export async function readMaintenanceCandidates(
         continue;
       capture({
         kind: 'issue',
+        candidateKey: `${repo.id}:issue:${item.id}`,
         nativeId: String(item.id),
+        databaseId: item.id,
+        ...(item.node_id ? { nodeId: item.node_id } : {}),
+        actor: toSourceActor(item.user),
         issue: item.number,
         title: item.title,
         body: item.body ?? '',
@@ -127,6 +144,10 @@ export async function readMaintenanceCandidates(
       if (item.workflow_id !== workflow.id) throw new Fault('CI 工作流身份不一致', 502);
       if (
         item.head_branch !== defaultBranch ||
+        item.event === 'pull_request' ||
+        item.event === 'pull_request_target' ||
+        (item.head_repository?.full_name &&
+          item.head_repository.full_name.toLowerCase() !== repo.github.toLowerCase()) ||
         item.status !== 'completed' ||
         !['failure', 'timed_out', 'action_required', 'startup_failure'].includes(
           item.conclusion ?? '',
@@ -140,7 +161,12 @@ export async function readMaintenanceCandidates(
       );
       capture({
         kind: 'ci',
+        candidateKey: `${repo.id}:ci:${item.workflow_id}:${item.head_branch}:${item.head_sha}`,
         nativeId: String(item.id),
+        workflowId: item.workflow_id,
+        runAttempt: item.run_attempt,
+        conclusion: item.conclusion ?? undefined,
+        actor: toSourceActor(item.actor),
         title: item.name,
         body: `${item.name}: ${item.conclusion}`,
         url: item.html_url,
@@ -161,3 +187,52 @@ export async function readMaintenanceCandidates(
   }
   return result;
 }
+
+export async function findMaintenanceReply(
+  read: ApiRead,
+  readPage: Read,
+  repo: Repo,
+  reply: MaintenanceReply,
+) {
+  const matches: z.infer<typeof sourceCommentSchema>[] = [];
+  const started = Date.now();
+  const user = z.object({ id: z.number().int().positive() }).parse(await read('user'));
+  const marker = `<!-- phantom-maintenance-reply:${reply.id} -->`;
+  for (let page = 1; page <= 500; page++) {
+    if (Date.now() - started > 120_000) throw new Fault('回复核对分页超时，不能确认不存在', 502);
+    const comments = z
+      .array(sourceCommentSchema)
+      .parse(
+        await readPage(
+          `repos/${repo.github}/issues/${reply.targetNumber}/comments?per_page=20&page=${page}`,
+        ),
+      );
+    for (const comment of comments) {
+      if (!comment.body.includes(marker)) continue;
+      if (comment.body !== reply.body || comment.user.id !== user.id)
+        throw new Fault('远端回复标记或正文存在歧义，需核对', 409);
+      matches.push(comment);
+    }
+    if (comments.length < 20) {
+      if (matches.length > 1) throw new Fault('远端存在重复回复，不能自动采纳', 409);
+      return matches[0];
+    }
+  }
+  throw new Fault('回复核对未读完全部分页，不能确认不存在', 502);
+}
+
+export const maintenanceReplyBinding = (reply: MaintenanceReply) =>
+  createHash('sha256')
+    .update(
+      JSON.stringify({
+        id: reply.id,
+        observationId: reply.observationId,
+        candidateKey: reply.candidateKey,
+        repoId: reply.repoId,
+        targetKind: reply.targetKind,
+        targetNumber: reply.targetNumber,
+        purpose: reply.purpose,
+        body: reply.body,
+      }),
+    )
+    .digest('hex');

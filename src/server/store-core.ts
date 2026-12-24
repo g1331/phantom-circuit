@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { IntakeSource, SourceInput, InputAssessment, SourceReply } from '../shared/intake.ts';
 import type {
+  MaintenanceAuthorization,
   MaintenanceRule,
   MaintenanceCandidate,
   MaintenanceObservation,
+  MaintenanceReply,
   MaintenanceHealth,
 } from '../shared/maintenance.ts';
 import type { Collaboration, FollowUp } from '../shared/collaboration.ts';
@@ -64,6 +66,7 @@ export type Entities = {
   maintenanceRule: MaintenanceRule;
   maintenanceCandidate: MaintenanceCandidate;
   maintenanceObservation: MaintenanceObservation;
+  maintenanceReply: MaintenanceReply;
   maintenanceHealth: MaintenanceHealth;
   followUp: FollowUp;
   collaboration: Collaboration;
@@ -210,7 +213,25 @@ export interface StoreContext {
       input: SourceInput;
       assessment: InputAssessment;
     };
+    maintenance?: {
+      auth: MaintenanceAuthorization;
+      candidate: MaintenanceCandidate;
+      observation: MaintenanceObservation;
+      rule: MaintenanceRule;
+    };
   };
+  revalidateMaintenanceAuthority(
+    auth: MaintenanceAuthorization,
+    phase: 'assess' | 'create' | 'continue' | 'external_write',
+    options?: { taskId?: string; sourceMessageId?: string },
+  ):
+    | { ok: true; rule: MaintenanceRule }
+    | { ok: false; code: string; reason: string; staleRule?: boolean };
+  assertMaintenanceAuthority(
+    auth: MaintenanceAuthorization,
+    phase: 'assess' | 'create' | 'continue' | 'external_write',
+    options?: { taskId?: string; sourceMessageId?: string },
+  ): MaintenanceRule;
   rebindIncidentAssessment(incidentId: string, previousRunId: string, successorRunId: string): void;
   updateIncident(
     keyOrProject: string,

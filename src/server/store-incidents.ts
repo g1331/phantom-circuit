@@ -129,7 +129,10 @@ export function claimIncidentAssessment(ctx: StoreContext, key: string, assessme
 export function createClarification(ctx: StoreContext, input: unknown): Clarification {
   const parsed = clarificationInput.parse(input);
   const authority = ctx.sourceAuthority(parsed.sourceMessageId, parsed.projectId);
-  if (authority.external?.assessment.disposition.status === 'no_action')
+  if (
+    authority.external?.assessment.disposition.status === 'no_action' ||
+    authority.maintenance?.observation.execution === 'no_action'
+  )
     throw new Fault('此请求已记录无需行动判断', 409);
   const source = authority.message;
   if (!source || source.projectId !== parsed.projectId)

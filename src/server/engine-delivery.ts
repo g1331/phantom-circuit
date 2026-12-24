@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   externalDeliveryHold,
   externalDevelopmentHeld,
+  hasImportedIssue,
   historicalCompletionReason,
   isExternalDelivery,
   issueFree,
@@ -30,6 +31,10 @@ import {
 export async function finalize(host: EngineHost, task: Task) {
   await host.collectFeedback(task);
   task = host.store.task(task.id);
+  if (task.maintenanceOrigin)
+    host.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+      taskId: task.id,
+    });
   if (task.pendingFeedback?.length || new FollowUps(host.store).queued(task.id).length) return;
   if (!mergeReady(task)) throw new Fault('缺少当前版本的测试或 Policy 2 评审证据');
   const pr = await host.github.pull(task);
@@ -63,6 +68,10 @@ export async function finalize(host: EngineHost, task: Task) {
     !mergeReady(accepted)
   )
     return;
+  if (accepted.maintenanceOrigin)
+    host.store.assertMaintenanceAuthority(accepted.maintenanceOrigin, 'external_write', {
+      taskId: accepted.id,
+    });
   task = host.store.updateTask(task.id, {
     mergeApproval: { head: task.head!, base: task.base! },
   });
@@ -219,6 +228,9 @@ export async function completed(host: EngineHost, task: Task) {
     latest.pr !== task.pr ||
     latest.issueOrigin?.inputId !== task.issueOrigin?.inputId ||
     latest.issueOrigin?.assessmentId !== task.issueOrigin?.assessmentId ||
+    latest.maintenanceOrigin?.observationId !== task.maintenanceOrigin?.observationId ||
+    latest.maintenanceOrigin?.authorizationVersionId !==
+      task.maintenanceOrigin?.authorizationVersionId ||
     !mergeReady(latest) ||
     latest.mergeApproval?.head !== latest.head ||
     latest.mergeApproval?.base !== latest.base
@@ -226,21 +238,43 @@ export async function completed(host: EngineHost, task: Task) {
     host.block(task.id, '远端合并核对期间任务证据发生变化，需要 PM 核对');
     return;
   }
-  if (task.issueOrigin) {
+  if (latest.maintenanceOrigin) {
+    const check = host.store.revalidateMaintenanceAuthority(
+      latest.maintenanceOrigin,
+      'external_write',
+      { taskId: latest.id },
+    );
+    if (!check.ok) {
+      if (check.code === 'maintenance_admission_paused') return;
+      host.block(task.id, check.reason);
+      return;
+    }
+  }
+  if (hasImportedIssue(task)) {
     if (host.store.project(task.projectId).admissionPaused) return;
-    const { external } = host.store.sourceAuthority(
+    const authority = host.store.sourceAuthority(
       latest.sourceMessageId,
       latest.projectId,
       latest.repoId,
     );
-    if (
-      external?.input.id !== task.issueOrigin.inputId ||
-      external?.assessment.id !== task.issueOrigin.assessmentId ||
-      external?.assessment.disposition.status !== 'accepted' ||
-      latest.issue !== external.input.number ||
-      latest.issueNodeId !== external.input.nativeId ||
-      latest.issueUrl !== external.input.url
-    ) {
+    const validExternal =
+      !!task.issueOrigin &&
+      authority.external?.input.id === task.issueOrigin.inputId &&
+      authority.external?.assessment.id === task.issueOrigin.assessmentId &&
+      authority.external?.assessment.disposition.status === 'accepted' &&
+      latest.issue === authority.external.input.number &&
+      latest.issueNodeId === authority.external.input.nativeId &&
+      latest.issueUrl === authority.external.input.url;
+    const validMaintenance =
+      task.maintenanceOrigin?.kind === 'issue' &&
+      !!task.maintenanceOrigin.issue &&
+      authority.maintenance?.auth.observationId === task.maintenanceOrigin.observationId &&
+      authority.maintenance?.observation.execution === 'accepted' &&
+      latest.issue === task.maintenanceOrigin.issue.number &&
+      latest.issueNodeId === task.maintenanceOrigin.issue.nodeId &&
+      latest.issueDatabaseId === task.maintenanceOrigin.issue.databaseId &&
+      latest.issueUrl === task.maintenanceOrigin.issue.url;
+    if (!validExternal && !validMaintenance) {
       host.block(task.id, '原 Issue 来源或授权证据发生变化，需要 PM 核对');
       return;
     }
@@ -315,6 +349,7 @@ export async function deliverCompletion(host: EngineHost, task: Task) {
   host.store.transaction(() => {
     if (!host.store.task(task.id).completionDeliveryPending) return;
     host.intake.outcome(task, notice.content);
+    host.maintenance.outcome(task, notice.content);
     new FollowUps(host.store).complete(task.id);
     if (!external) {
       const message = host.store.addMessage(task.projectId, 'assistant', notice.content);
@@ -486,7 +521,7 @@ export async function sync(host: EngineHost) {
           await completeExternal(host, current, issue);
           continue;
         }
-        if (!t.issueOrigin && t.issueBody && issue.body !== t.issueBody) {
+        if (!hasImportedIssue(t) && t.issueBody && issue.body !== t.issueBody) {
           if (t.control === 'paused' && t.blocked === 'GitHub 需求发生变化，PM 正在核对')
             continue;
           host.control(t.id, 'pause', { source: 'host', reason: 'sync_issue_changed' });

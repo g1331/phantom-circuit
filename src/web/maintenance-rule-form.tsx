@@ -1,15 +1,26 @@
 import { useState, type FormEvent } from 'react';
-import type { MaintenanceRule } from '../shared/maintenance.ts';
+import type { MaintenanceKind, MaintenanceRule } from '../shared/maintenance.ts';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
+
+export function maintenanceModeKey(
+  mode: MaintenanceRule['mode'],
+  kind: MaintenanceKind,
+  automaticKinds: readonly MaintenanceKind[] = ['issue'],
+) {
+  if (mode !== 'auto') return `maintenance.${mode}` as const;
+  return automaticKinds.includes(kind) ? 'maintenance.autoIssue' : 'maintenance.autoCiPending';
+}
 
 export function MaintenanceRuleForm({
   repoId,
   rule,
+  automaticKinds = ['issue'],
   onSaved,
 }: {
   repoId: string;
   rule?: MaintenanceRule;
+  automaticKinds?: readonly MaintenanceKind[];
   onSaved: () => Promise<void>;
 }) {
   const { t, host } = useLocale();
@@ -46,6 +57,7 @@ export function MaintenanceRuleForm({
       setBusy(false);
     }
   }
+  const autoActive = automaticKinds.includes(kind);
   return (
     <form className="flow-receiving-form maintenance-rule-form" onSubmit={save}>
       <label>
@@ -57,11 +69,16 @@ export function MaintenanceRuleForm({
         <select value={mode} onChange={(event) => setMode(event.target.value as typeof mode)}>
           {(['off', 'observe', 'auto'] as const).map((value) => (
             <option key={value} value={value}>
-              {t(`maintenance.${value}`)}
+              {t(maintenanceModeKey(value, kind, automaticKinds))}
             </option>
           ))}
         </select>
       </label>
+      {mode === 'auto' && (
+        <p className="muted maintenance-mode-note">
+          {t(autoActive ? 'maintenance.autoNoteIssue' : 'maintenance.autoNoteCi')}
+        </p>
+      )}
       <label>
         {t('maintenance.kind')}
         <select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}>
