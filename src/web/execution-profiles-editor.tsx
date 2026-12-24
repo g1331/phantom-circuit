@@ -9,6 +9,7 @@ import {
   type ExecutionProfile,
   type ProjectExecutionProfileMode,
 } from '../shared/execution-profiles.ts';
+import { harnessDriverLabels } from '../shared/harnesses.ts';
 import type { AgentKind, ModelDiscovery, Project, Provider, Settings } from '../shared/types.ts';
 import { api } from './api.ts';
 import { ErrorText } from './error-text.tsx';
@@ -42,7 +43,7 @@ function providerDisplayName(
   providers: Provider[],
   officialLabel: string,
 ) {
-  if (agentKind === 'omp') return providerId;
+  if (agentKind !== 'codex') return providerId;
   const found = providers.find((item) => item.id === providerId);
   if (!found) return providerId;
   return found.kind === 'codex' ? officialLabel : found.name;
@@ -409,6 +410,8 @@ export function ExecutionProfilesEditor({
                   >
                     <option value="omp">OMP</option>
                     <option value="codex">Codex</option>
+                    <option value="claude">Claude Code</option>
+                    <option value="acp">ACP</option>
                   </select>
                 </label>
               </div>
@@ -755,7 +758,7 @@ export function ExecutionProfilesEditor({
                   <div className="exec-profile-title">
                     <strong>{item.name}</strong>
                     <span className="exec-backend-badge">
-                      {item.agentKind === 'omp' ? 'OMP' : 'Codex'}
+                      {harnessDriverLabels[item.agentKind] ?? item.agentKind}
                     </span>
                   </div>
                   {!isInherited && (

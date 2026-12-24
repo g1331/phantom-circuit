@@ -20,9 +20,10 @@ import { captureDeliveryRuntime, type DeliveryRuntime } from './delivery-runtime
 import { z } from 'zod';
 import { Store, Fault, now, redact } from './store.ts';
 import { Codex, CodexTurnError, type ToolSpec } from './codex.ts';
-import { OmpBackend } from './omp.ts';
+import { HarnessRegistry } from './harness-registry.ts';
+import { McpHostServer, type McpRunGrant } from './mcp-host.ts';
 import { normalizeUsage } from './usage.ts';
-import type { AgentBackend, AgentProfile, AgentUsage } from './agent-backend.ts';
+import { AgentTurnError, type AgentBackend, type AgentProfile, type AgentUsage } from './agent-backend.ts';
 import { PMActivities } from './pm-activity.ts';
 import { GitHub, type PullState } from './github.ts';
 import { Workspaces } from './workspaces.ts';
@@ -108,6 +109,8 @@ export class Engine {
   /** Explicit factories are test adapters; production chooses from Run.agentKind. */
   private readonly injectedFactory?: AgentFactory;
   private readonly deliveryRuntime: Promise<DeliveryRuntime>;
+  readonly mcpHost: McpHostServer;
+  readonly harnesses: HarnessRegistry;
   readonly intake: Intake;
   readonly maintenance: Maintenance;
   private readonly host: EngineHost;
@@ -225,6 +228,12 @@ export class Engine {
     options: EngineOptions = {},
   ) {
     this.host = this.createHost();
+    this.mcpHost = new McpHostServer();
+    this.harnesses = new HarnessRegistry({
+      store,
+      dataDir,
+      factories: options.harnessFactories,
+    });
     this.intake = new Intake(store, github, (message) => this.chat(message));
     this.maintenance = new Maintenance(
       store,
@@ -398,7 +407,7 @@ export class Engine {
   }
   private createAgent(run: Run): AgentRuntime {
     if (this.injectedFactory) return this.injectedFactory();
-    return run.agentKind === 'omp' ? new OmpBackend({ dataDir: this.dataDir }) : new Codex();
+    return this.harnesses.createForRun(run).backend;
   }
   private agentProfile(run: Run): AgentProfile {
     const profile = run.profileConfig;
@@ -406,13 +415,14 @@ export class Engine {
     return {
       model: profile.model,
       effort: profile.effort,
-      ...(run.agentKind === 'omp' ? { provider: profile.providerId } : {}),
+      ...(run.agentKind !== 'codex' ? { provider: profile.providerId } : {}),
     };
   }
   start(): Promise<void> {
     if (this.startup) return this.startup;
     this.stopping = false;
     this.startup = (async () => {
+      await this.mcpHost.start();
       this.store.recover();
       // Reconcile durable steer outcomes before recovery can enqueue any new PM turn.
       await this.reconcileSteers();
@@ -473,6 +483,7 @@ export class Engine {
       await Promise.allSettled(pending);
       await Promise.resolve();
     }
+    await this.mcpHost.stop();
     this.started = false;
     this.startup = undefined;
   }
@@ -596,6 +607,88 @@ export class Engine {
     c.on?.('failure', (error: unknown) => {
       if (error !== undefined) this.store.recordRunDiagnostic(run.id, String(error));
     });
+    const runGrants: McpRunGrant[] = [];
+    const usesScopedMcp =
+      !this.injectedFactory && (run.agentKind === 'claude' || run.agentKind === 'acp');
+    const resolveRoleTools = () =>
+      run.purpose === 'followup' ||
+      (run.collaborationId &&
+        this.store.get('collaboration', run.collaborationId)?.mode === 'read')
+        ? ['read', 'grep', 'glob']
+        : run.purpose && run.purpose !== 'collaboration'
+          ? []
+          : ROLE_ALLOWED_TOOLS[run.role];
+    const executionAgent: AgentRuntime = usesScopedMcp
+      ? Object.assign(Object.create(c), {
+          thread: async (threadOptions: Parameters<AgentRuntime['thread']>[0]) => {
+            const allowedTools = threadOptions.allowedTools ?? resolveRoleTools();
+            if (
+              threadOptions.tools?.length &&
+              threadOptions.toolHandler &&
+              !threadOptions.mcpEndpoint
+            ) {
+              await this.mcpHost.start();
+              const grant = this.mcpHost.registerRun({
+                runId: run.id,
+                role: run.role,
+                projectId: run.projectId,
+                taskId: run.taskId,
+                repoId: run.repoId,
+                ownerEpoch: run.ownerEpoch,
+                tools: threadOptions.tools,
+                handler: threadOptions.toolHandler,
+                signal: abort.signal,
+                verifyScope: () => {
+                  if (abort.signal.aborted || this.stopping)
+                    throw new Fault('当前 Run 已停止或暂停，工具权限已收回', 403);
+                  const liveRun = this.store.get('run', run.id);
+                  if (!liveRun || !['running', 'waiting'].includes(liveRun.status))
+                    throw new Fault('当前 Run 已结束，工具权限已失效', 403);
+                  if (run.ownerMessageId)
+                    throw new Fault('负责人问答没有宿主工具权限', 403);
+                  if (run.taskId) {
+                    const liveTask = this.store.get('task', run.taskId);
+                    if (!liveTask || ['done', 'cancelled'].includes(liveTask.stage))
+                      throw new Fault('关联任务已结束，工具权限已失效', 403);
+                    if (
+                      run.role === 'dev' &&
+                      run.ownerEpoch !== undefined &&
+                      (liveTask.ownerEpoch ?? 0) !== run.ownerEpoch
+                    )
+                      throw new Fault('工作负责人已更换，原负责人的工具权限已失效', 403);
+                  }
+                },
+                onToolStart: (callId, toolName, args) => {
+                  progress.at = Date.now();
+                  activities?.notification('item/started', {
+                    item: { id: callId, type: 'dynamicToolCall', tool: toolName, arguments: args },
+                  });
+                },
+                onToolEnd: (callId, toolName, args, outcome) => {
+                  progress.at = Date.now();
+                  activities?.notification('item/completed', {
+                    item: {
+                      id: callId,
+                      type: 'dynamicToolCall',
+                      tool: toolName,
+                      arguments: args,
+                      status: outcome.ok ? 'completed' : 'failed',
+                      ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
+                    },
+                  });
+                },
+              });
+              runGrants.push(grant);
+              return c.thread({
+                ...threadOptions,
+                allowedTools,
+                mcpEndpoint: { url: grant.url, token: grant.token, serverName: 'phantom_host' },
+              });
+            }
+            return c.thread({ ...threadOptions, allowedTools });
+          },
+        })
+      : c;
     try {
       if (this.stopping) throw new Fault('Engine 正在停止', 409);
       if (!this.injectedFactory && run.profileConfig && isUnconfiguredProfile(run.profileConfig)) {
@@ -636,15 +729,11 @@ export class Engine {
           cwd,
           profile: this.agentProfile(run),
           dataDir: this.dataDir,
-          allowedTools:
-            run.purpose === 'followup' ||
-            (run.collaborationId &&
-              this.store.get('collaboration', run.collaborationId)?.mode === 'read')
-              ? ['read', 'grep', 'glob']
-              : run.purpose && run.purpose !== 'collaboration'
-                ? []
-                : ROLE_ALLOWED_TOOLS[run.role],
+          allowedTools: resolveRoleTools(),
         } as any);
+      } else if (usesScopedMcp) {
+        await this.mcpHost.start();
+        await c.start();
       } else {
         const connection = await new Providers(this.store).connection(
           run.profileConfig?.providerId ?? 'codex',
@@ -652,7 +741,7 @@ export class Engine {
         if (connection && run.provider?.baseUrl) connection.baseUrl = run.provider.baseUrl;
         await c.start(connection);
       }
-      const result = await fn(c, abort.signal);
+      const result = await fn(executionAgent, abort.signal);
       if (abort.signal.aborted) throw tripOf(abort.signal) ?? new Fault('执行已暂停', 409);
       endSteer('completed');
       activities?.close();
@@ -669,7 +758,7 @@ export class Engine {
             ? 'waiting'
             : abort.signal.aborted && !tripOf(abort.signal)
               ? 'paused'
-              : e instanceof CodexTurnError
+              : e instanceof CodexTurnError || e instanceof AgentTurnError
                 ? e.status
                 : 'failed',
           String(e),
@@ -682,6 +771,8 @@ export class Engine {
         );
       throw e;
     } finally {
+      for (const grant of runGrants) grant.revoke();
+      this.mcpHost.revokeRun(run.id);
       endSteer(this.stopping ? 'shutdown' : 'failed');
       abort.signal.removeEventListener('abort', onAbort);
       if (this.progress.get(run.id) === progress) this.progress.delete(run.id);
@@ -1094,6 +1185,11 @@ export class Engine {
             dataDir: this.dataDir,
             allowedTools: ROLE_ALLOWED_TOOLS[run.role],
           } as any);
+        } else if (
+          (run.agentKind === 'claude' || run.agentKind === 'acp') &&
+          !(agent instanceof Codex)
+        ) {
+          await agent.start();
         } else {
           const connection = await new Providers(this.store).connection(
             run.profileConfig?.providerId ?? 'codex',
@@ -2484,6 +2580,7 @@ export class Engine {
       ownerProfile: undefined,
       devThreadProviderId: undefined,
       devThreadAgentKind: undefined,
+      devThreadHarnessId: undefined,
       devThreadProfileVersion: undefined,
       devThreadProfile: undefined,
       retries: 0,

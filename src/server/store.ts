@@ -44,6 +44,13 @@ import {
   type StoreContext,
 } from './store-core.ts';
 export { Fault, id, now, redact, type MessageOptions, type RunOptions } from './store-core.ts';
+import {
+  defaultHarnessIdForDriver,
+  type HarnessDriver,
+  type HarnessInstance,
+  type HarnessProbeSummary,
+} from '../shared/harnesses.ts';
+import * as storeHarnesses from './store-harnesses.ts';
 import * as storeProfiles from './store-profiles.ts';
 import { defaults, initializeOmpProfiles, ompProfileInitialization } from './store-profiles.ts';
 export { defaults, initializeOmpProfiles, ompProfileInitialization } from './store-profiles.ts';
@@ -167,6 +174,7 @@ export class Store {
       }
     });
     this.transaction(() => {
+      storeHarnesses.seedBuiltInHarnesses(this.ctx);
       const storedSettings = this.get('settings', 'global');
       const settings = storeProfiles.normalizeSettings(storedSettings ?? structuredClone(defaults));
       this.put('settings', 'global', settings);
@@ -354,6 +362,34 @@ export class Store {
     if (!x) throw new Fault('任务不存在', 404);
     return x;
   }
+  listHarnesses(): HarnessInstance[] {
+    return storeHarnesses.listHarnesses(this.ctx);
+  }
+  getHarness(harnessId: string): HarnessInstance {
+    return storeHarnesses.getHarness(this.ctx, harnessId);
+  }
+  createHarness(input: unknown): HarnessInstance {
+    return storeHarnesses.createHarness(this.ctx, input);
+  }
+  updateHarness(harnessId: string, patch: unknown): HarnessInstance {
+    return storeHarnesses.updateHarness(this.ctx, harnessId, patch);
+  }
+  deleteHarness(harnessId: string) {
+    return storeHarnesses.deleteHarness(this.ctx, harnessId);
+  }
+  recordHarnessProbe(harnessId: string, probe: HarnessProbeSummary): HarnessInstance {
+    return storeHarnesses.recordHarnessProbe(this.ctx, harnessId, probe);
+  }
+  resolveHarnessInstance(
+    driver: HarnessDriver,
+    harnessId?: string,
+    options?: { requireEnabled?: boolean },
+  ): HarnessInstance {
+    return storeHarnesses.resolveHarnessInstance(this.ctx, driver, harnessId, options);
+  }
+  assertHarnessUnused(harnessId: string): void {
+    return storeHarnesses.assertHarnessUnused(this.ctx, harnessId);
+  }
   settings() {
     return this.get('settings', 'global')!;
   }
@@ -437,10 +473,12 @@ export class Store {
       const project = this.project(run.projectId);
       // A late reply must not restore a binding invalidated while this Run was in flight.
       if ((project.profileVersion ?? 0) !== (run.profileVersion ?? 0)) return;
+      const resolvedHarnessId = run.harnessId ?? defaultHarnessIdForDriver(run.agentKind);
       this.updateTask(run.taskId, {
         devThreadId: threadId,
         devThreadProviderId: run.profileConfig?.providerId ?? run.model?.providerId ?? 'codex',
         devThreadAgentKind: run.agentKind,
+        ...(resolvedHarnessId ? { devThreadHarnessId: resolvedHarnessId } : {}),
         devThreadProfileVersion: run.profileVersion ?? project.profileVersion ?? 0,
         devThreadProfile: run.profileConfig ? structuredClone(run.profileConfig) : undefined,
       });
@@ -449,15 +487,18 @@ export class Store {
     const project = this.project(run.projectId);
     // A late reply must not restore a binding invalidated while this Run was in flight.
     if ((project.profileVersion ?? 0) !== (run.profileVersion ?? 0)) return;
-    if (run.role === 'pm')
+    if (run.role === 'pm') {
+      const resolvedHarnessId = run.harnessId ?? defaultHarnessIdForDriver(run.agentKind);
       this.put('project', project.id, {
         ...project,
         pmThreadId: threadId,
         pmThreadProviderId: run.profileConfig?.providerId ?? run.model?.providerId ?? 'codex',
         pmThreadAgentKind: run.agentKind,
+        ...(resolvedHarnessId ? { pmThreadHarnessId: resolvedHarnessId } : {}),
         pmThreadProfileVersion: run.profileVersion ?? project.profileVersion ?? 0,
         pmThreadProfile: run.profileConfig ? structuredClone(run.profileConfig) : undefined,
       });
+    }
   }
   event(
     type: string,
@@ -647,6 +688,7 @@ export class Store {
       teamInstructions: this.list('teamInstructions'),
       suggestions: this.list('suggestion'),
       activities: options ? [] : this.list('activity'),
+      harnesses: this.list('harness'),
       providers: [{ ...officialProvider }, ...this.list('provider')],
       projects: this.list('project'),
       repos: this.list('repo'),
@@ -1598,6 +1640,7 @@ export class Store {
       delete t.devThreadId;
       delete t.devThreadProviderId;
       delete t.devThreadAgentKind;
+      delete t.devThreadHarnessId;
       delete t.devThreadProfileVersion;
     }
     this.put('task', key, t);
@@ -1653,6 +1696,7 @@ export class Store {
       run: source,
       threadId: source.threadId,
       agentKind: source.agentKind,
+      harnessId: source.harnessId ?? defaultHarnessIdForDriver(source.agentKind),
       profileConfig: source.profileConfig,
     };
   }
@@ -1675,6 +1719,7 @@ export class Store {
         : {}),
       ownerEpoch: task.ownerEpoch ?? 0,
       agentKind: source.agentKind,
+      ...(source.harnessId ? { harnessId: source.harnessId } : {}),
       agentVersion: fixed.agentVersion,
       provider: structuredClone(fixed.provider),
       model: structuredClone(fixed.model),
@@ -1736,6 +1781,7 @@ export class Store {
         : {}),
       ownerEpoch: previous.ownerEpoch ?? task.ownerEpoch ?? 0,
       agentKind: previous.agentKind,
+      ...(previous.harnessId ? { harnessId: previous.harnessId } : {}),
       agentVersion: previous.agentVersion,
       provider: structuredClone(previous.provider),
       model: structuredClone(previous.model),
@@ -1829,12 +1875,16 @@ export class Store {
       left.providerId === right.providerId &&
       left.model === right.model &&
       left.effort === right.effort;
+    const effectiveHarnessId =
+      selected.harnessId ?? defaultHarnessIdForDriver(selected.agentKind);
     const pmThreadMatches =
       role === 'pm' &&
       project.pmThreadId &&
       (project.pmThreadProviderId ?? 'codex') === profileConfig.providerId &&
       (project.pmThreadAgentKind === undefined ||
         project.pmThreadAgentKind === selected.agentKind) &&
+      (project.pmThreadHarnessId === undefined ||
+        project.pmThreadHarnessId === effectiveHarnessId) &&
       (project.pmThreadProfileVersion === undefined ||
         project.pmThreadProfileVersion === version) &&
       profileMatches(project.pmThreadProfile, profileConfig);
@@ -1845,11 +1895,14 @@ export class Store {
       (taskRecord.devThreadProviderId ?? 'codex') === profileConfig.providerId &&
       (taskRecord.devThreadAgentKind === undefined ||
         taskRecord.devThreadAgentKind === selected.agentKind) &&
+      (taskRecord.devThreadHarnessId === undefined ||
+        taskRecord.devThreadHarnessId === effectiveHarnessId) &&
       (taskRecord.devThreadProfileVersion === undefined ||
         taskRecord.devThreadProfileVersion === version) &&
       profileMatches(taskRecord.devThreadProfile, profileConfig);
     const model: ModelIdentity = {
       agentKind: selected.agentKind,
+      ...(effectiveHarnessId ? { harnessId: effectiveHarnessId } : {}),
       providerId: profileConfig.providerId,
       model: profileConfig.model,
       effort: profileConfig.effort,
@@ -1885,6 +1938,7 @@ export class Store {
         ? { ownerEpoch: taskRecord.ownerEpoch ?? 0 }
         : {}),
       agentKind: selected.agentKind,
+      ...(effectiveHarnessId ? { harnessId: effectiveHarnessId } : {}),
       ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
       ...(provider
         ? {

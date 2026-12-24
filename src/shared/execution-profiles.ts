@@ -67,6 +67,7 @@ export interface ExecutionProfile {
   id: string;
   name: string;
   agentKind: AgentKind;
+  harnessId?: string;
   providerId: string;
   model: string;
   effort: string;
@@ -79,6 +80,7 @@ export interface ExecutionProfileInput {
   id?: string;
   name: string;
   agentKind: AgentKind;
+  harnessId?: string;
   providerId: string;
   model: string;
   effort: string;
@@ -91,6 +93,7 @@ export interface ExecutionProfileInput {
 export interface ExecutionSelection {
   profileId?: string;
   profileName: string;
+  harnessId?: string;
   responsibility: ExecutionResponsibility;
   requestedCapability: ExecutionCapability;
   matchedCapability?: ExecutionCapability;
@@ -116,6 +119,7 @@ export type ExecutionSelectionResult =
       ok: true;
       profileRecord: ExecutionProfile;
       agentKind: AgentKind;
+      harnessId?: string;
       profile: Profile;
       selection: ExecutionSelection;
     }
@@ -314,10 +318,12 @@ export function selectExecutionProfile(
       ok: true,
       profileRecord: structuredClone(picked),
       agentKind: picked.agentKind,
+      ...(picked.harnessId ? { harnessId: picked.harnessId } : {}),
       profile: executionProfileToRuntimeProfile(picked),
       selection: {
         profileId: picked.id,
         profileName: picked.name,
+        ...(picked.harnessId ? { harnessId: picked.harnessId } : {}),
         responsibility: request.responsibility,
         requestedCapability: request.requestedCapability,
         matchedCapability: matched,
@@ -351,10 +357,12 @@ export function selectExecutionProfile(
         ok: true,
         profileRecord: structuredClone(picked),
         agentKind: picked.agentKind,
+        ...(picked.harnessId ? { harnessId: picked.harnessId } : {}),
         profile: executionProfileToRuntimeProfile(picked),
         selection: {
           profileId: picked.id,
           profileName: picked.name,
+          ...(picked.harnessId ? { harnessId: picked.harnessId } : {}),
           responsibility: request.responsibility,
           requestedCapability: request.requestedCapability,
           matchedCapability: capability,
@@ -376,10 +384,12 @@ export function selectExecutionProfile(
       ok: true,
       profileRecord: structuredClone(picked),
       agentKind: picked.agentKind,
+      ...(picked.harnessId ? { harnessId: picked.harnessId } : {}),
       profile: executionProfileToRuntimeProfile(picked),
       selection: {
         profileId: picked.id,
         profileName: picked.name,
+        ...(picked.harnessId ? { harnessId: picked.harnessId } : {}),
         responsibility: request.responsibility,
         requestedCapability: request.requestedCapability,
         matchedCapability: capability,

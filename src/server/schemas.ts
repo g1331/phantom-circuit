@@ -1,6 +1,51 @@
 import { executionCapabilities } from '../shared/execution-profiles.ts';
+import { harnessDrivers } from '../shared/harnesses.ts';
 import { priorityLevels } from '../shared/priority.ts';
 import { z } from 'zod';
+export const agentKindSchema = z.enum(harnessDrivers);
+const noControlChars = (label: string) =>
+  z
+    .string()
+    .trim()
+    .refine((value) => !/[\r\n\0]/.test(value), `${label}包含无效控制字符`);
+const harnessEnvSchema = z.record(
+  z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, '环境变量名称无效'),
+  z
+    .string()
+    .max(4096)
+    .refine((value) => !/[\r\n\0]/.test(value), '环境变量值包含无效字符'),
+);
+export const harnessCreateSchema = z
+  .object({
+    id: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/, 'Harness ID 格式无效')
+      .optional(),
+    name: z.string().trim().min(1).max(100),
+    driver: agentKindSchema,
+    enabled: z.boolean().optional(),
+    binaryPath: noControlChars('binaryPath').min(1).max(1024).optional(),
+    args: z.array(noControlChars('args').max(1024)).max(64).optional(),
+    configDir: noControlChars('configDir').min(1).max(1024).optional(),
+    env: harnessEnvSchema.optional(),
+    authMode: z.enum(['native_subscription', 'custom_provider']).optional(),
+  })
+  .strict();
+export const harnessPatchSchema = z
+  .object({
+    name: z.string().trim().min(1).max(100).optional(),
+    enabled: z.boolean().optional(),
+    binaryPath: noControlChars('binaryPath').min(1).max(1024).nullable().optional(),
+    args: z.array(noControlChars('args').max(1024)).max(64).nullable().optional(),
+    configDir: noControlChars('configDir').min(1).max(1024).nullable().optional(),
+    env: harnessEnvSchema.nullable().optional(),
+    authMode: z.enum(['native_subscription', 'custom_provider']).optional(),
+  })
+  .strict();
 export const priorityUpdateInput = z
   .object({
     taskId: z.string().min(1),
@@ -139,7 +184,8 @@ export const executionProfileSchema = z
   .object({
     id: z.string().trim().min(1).max(100),
     name: z.string().trim().min(1).max(100),
-    agentKind: z.enum(['omp', 'codex']),
+    agentKind: agentKindSchema,
+    harnessId: z.string().trim().min(1).max(100).optional(),
     providerId: z.string().trim().min(1).max(100),
     model: z.string().trim().min(1).max(256),
     effort: z.string().trim().min(1).max(100),
@@ -157,7 +203,7 @@ export const settingsSchema = z
     reviewLimit: limit,
     executionProfiles: z.array(executionProfileSchema).max(64).optional(),
     profiles: profileSetSchema.optional(),
-    defaultAgent: z.enum(['omp', 'codex']).optional(),
+    defaultAgent: agentKindSchema.optional(),
     ompProfiles: profileSetSchema.optional(),
     ompProfileInitialization: z
       .object({
@@ -177,7 +223,12 @@ export const settingsSchema = z
       .optional(),
     secondaryReviewProfile: profileSchema.optional(),
     secondaryReviewProfiles: z
-      .object({ omp: profileSchema.optional(), codex: profileSchema.optional() })
+      .object({
+        omp: profileSchema.optional(),
+        codex: profileSchema.optional(),
+        claude: profileSchema.optional(),
+        acp: profileSchema.optional(),
+      })
       .strict()
       .optional(),
   })
@@ -237,7 +288,8 @@ export const reviewSchema = z
     questions: reviewQuestionsSchema.optional(),
     model: z
       .object({
-        agentKind: z.enum(['omp', 'codex']),
+        agentKind: agentKindSchema,
+        harnessId: z.string().optional(),
         providerId: z.string().optional(),
         model: z.string().min(1),
         effort: z.string().optional(),
@@ -247,7 +299,8 @@ export const reviewSchema = z
       .optional(),
     modelIdentity: z
       .object({
-        agentKind: z.enum(['omp', 'codex']),
+        agentKind: agentKindSchema,
+        harnessId: z.string().optional(),
         providerId: z.string().optional(),
         model: z.string().min(1),
         effort: z.string().optional(),
@@ -258,7 +311,7 @@ export const reviewSchema = z
     head: z.string().optional(),
     base: z.string().optional(),
     tests: z.array(z.any()).optional(),
-    agentKind: z.enum(['omp', 'codex']).optional(),
+    agentKind: agentKindSchema.optional(),
     agentVersion: z.string().optional(),
   })
   .strict()

@@ -22,6 +22,7 @@ import {
   type Profile,
 } from '../shared/types.ts';
 import { Codex } from './codex.ts';
+import type { HarnessRegistry } from './harness-registry.ts';
 import {
   executionProfileInputSchema,
   executionProfileSchema,
@@ -83,6 +84,8 @@ export type ProviderPrices = Record<string, PriceCard>;
 export interface AgentRuntimeFactories {
   codex: () => AgentBackend;
   omp: () => AgentBackend;
+  claude?: () => AgentBackend;
+  acp?: () => AgentBackend;
 }
 
 export interface PublicAgentModel {
@@ -414,7 +417,14 @@ export class Providers {
       );
       return { ok: true, profile: parsed, checked: checked.profile };
     }
-    const models = await agents.models('omp');
+    if (parsed.agentKind === 'claude' || parsed.agentKind === 'acp') {
+      const probe = await agents.probe(parsed.agentKind, parsed.providerId, parsed.harnessId);
+      if (probe.allowance?.status === 'authentication_error') {
+        throw new Fault(probe.allowance.error ?? `${parsed.agentKind} 尚未完成本机认证`, 409);
+      }
+      return { ok: true, profile: parsed, probe };
+    }
+    const models = await agents.models('omp', parsed.providerId, parsed.harnessId);
     const matched = models.find(
       (model) =>
         model.id === parsed.model && (!model.provider || model.provider === parsed.providerId),
@@ -750,25 +760,37 @@ export class AgentRuntime {
   private readonly allowanceCache = new Map<string, NormalizedAllowance>();
   private readonly throttleMs: number;
 
+  private readonly harnessRegistry?: HarnessRegistry;
+
   constructor(
     private readonly store: Store,
     private readonly providers: Providers,
     private readonly factories: AgentRuntimeFactories,
-    options: { allowanceThrottleMs?: number } = {},
+    options: { allowanceThrottleMs?: number; harnesses?: HarnessRegistry } = {},
   ) {
     this.throttleMs = options.allowanceThrottleMs ?? 10_000;
+    this.harnessRegistry = options.harnesses;
   }
 
-  private make(agent: AgentKind): AgentBackend {
-    return agent === 'codex' ? this.factories.codex() : this.factories.omp();
+  private make(agent: AgentKind, harnessId?: string): AgentBackend {
+    if (harnessId && this.harnessRegistry) {
+      return this.harnessRegistry.createForAgent(agent, harnessId).backend;
+    }
+    if (agent === 'codex') return this.factories.codex();
+    if (agent === 'omp') return this.factories.omp();
+    if (agent === 'claude' && this.factories.claude) return this.factories.claude();
+    if (agent === 'acp' && this.factories.acp) return this.factories.acp();
+    if (this.harnessRegistry) return this.harnessRegistry.createForAgent(agent, harnessId).backend;
+    throw new Fault(`未配置 ${agent} 后端工厂`, 503);
   }
 
   private async withBackend<T>(
     agent: AgentKind,
     providerId: string | undefined,
     work: (backend: AgentBackend) => Promise<T>,
+    harnessId?: string,
   ): Promise<T> {
-    const backend = this.make(agent);
+    const backend = this.make(agent, harnessId);
     try {
       const connection =
         agent === 'codex' ? await this.providers.connection(providerId ?? 'codex') : undefined;
@@ -779,15 +801,22 @@ export class AgentRuntime {
     }
   }
 
-  async models(agent: AgentKind, providerId?: string) {
-    const models = await this.withBackend(agent, providerId, (backend) =>
-      backend.modelCapabilities(),
+  async models(agent: AgentKind, providerId?: string, harnessId?: string) {
+    const models = await this.withBackend(
+      agent,
+      providerId,
+      (backend) => backend.modelCapabilities(),
+      harnessId,
     );
     return models.map(publicModel);
   }
 
-  async probe(agent: AgentKind, providerId?: string): Promise<AgentProbeResponse> {
-    const result = await this.withBackend(agent, providerId, (backend) => backend.probe());
+  async probe(
+    agent: AgentKind,
+    providerId?: string,
+    harnessId?: string,
+  ): Promise<AgentProbeResponse> {
+    const result = await this.withBackend(agent, providerId, (backend) => backend.probe(), harnessId);
     return {
       backend: result.backend,
       ...(result.protocol ? { protocol: result.protocol } : {}),
@@ -799,12 +828,44 @@ export class AgentRuntime {
     };
   }
 
+  async probeHarness(harnessId: string): Promise<{
+    harness: ReturnType<Store['getHarness']>;
+    probe: AgentProbeResponse;
+  }> {
+    if (!this.harnessRegistry) throw new Fault('Harness registry 未初始化', 503);
+    const { instance, result } = await this.harnessRegistry.probe(harnessId);
+    return {
+      harness: instance,
+      probe: {
+        backend: result.backend,
+        ...(result.protocol ? { protocol: result.protocol } : {}),
+        ...(result.protocolVersion !== undefined ? { protocolVersion: result.protocolVersion } : {}),
+        ...(result.version ? { version: result.version } : {}),
+        models: result.models.map(publicModel),
+        capabilities: result.capabilities,
+        ...(result.allowance ? { allowance: safeAgentAllowance(result.allowance) } : {}),
+      },
+    };
+  }
+
+  async modelsForHarness(harnessId: string, providerId?: string): Promise<PublicAgentModel[]> {
+    if (!this.harnessRegistry) throw new Fault('Harness registry 未初始化', 503);
+    const instance = this.store.getHarness(harnessId);
+    const connection =
+      instance.driver === 'codex'
+        ? await this.providers.connection(providerId ?? 'codex')
+        : undefined;
+    const models = await this.harnessRegistry.models(harnessId, connection);
+    return models.map(publicModel);
+  }
+
   async allowance(
     agent: AgentKind,
-    providerId = agent === 'codex' ? 'codex' : 'omp',
+    providerId = agent === 'codex' ? 'codex' : agent,
     force = false,
+    harnessId?: string,
   ): Promise<NormalizedAllowance> {
-    const key = `${agent}:${providerId}`;
+    const key = `${agent}:${harnessId ?? ''}:${providerId}`;
     const previous = this.store.accountAllowance(agent, providerId) ?? this.allowanceCache.get(key);
     const last = this.allowanceAt.get(key) ?? 0;
     if (!force && previous && Date.now() - last < this.throttleMs)
@@ -817,6 +878,7 @@ export class AgentRuntime {
           agent,
           agent === 'codex' ? providerId : undefined,
           (backend) => backend.accountAllowance(),
+          harnessId,
         );
         const normalized = normalizedAllowance(agent, providerId, value);
         this.store.saveAccountAllowance(normalized);

@@ -3,6 +3,9 @@ import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import type { HarnessInstance } from '../shared/harnesses.ts';
+import { AcpBackend } from './acp.ts';
+import { ClaudeCodeBackend } from './claude.ts';
 import { Codex } from './codex.ts';
 import { OmpBackend } from './omp.ts';
 import { bounded, redact } from './redaction.ts';
@@ -35,6 +38,9 @@ export interface DoctorExecResult {
 export interface DoctorProbeSummary {
   models: number;
   allowance?: string;
+  version?: string;
+  protocol?: string;
+  protocolVersion?: number;
 }
 
 export interface DoctorDependencies {
@@ -45,12 +51,20 @@ export interface DoctorDependencies {
   readFile?: (target: string) => Promise<string>;
   probeOmp?: () => Promise<DoctorProbeSummary>;
   probeCodex?: () => Promise<DoctorProbeSummary>;
+  probeClaude?: (instance?: HarnessInstance) => Promise<DoctorProbeSummary>;
+  probeAcp?: (instance: {
+    binaryPath: string;
+    args?: string[];
+    configDir?: string;
+    env?: Record<string, string>;
+  }) => Promise<DoctorProbeSummary>;
 }
 
 export interface DoctorOptions {
   dataDir?: string;
   projectRoot?: string;
   probeAgents?: boolean;
+  harnesses?: HarnessInstance[];
   deps?: DoctorDependencies;
 }
 
@@ -153,6 +167,52 @@ async function defaultProbeCodex(): Promise<DoctorProbeSummary> {
   }
 }
 
+async function defaultProbeClaude(instance?: HarnessInstance): Promise<DoctorProbeSummary> {
+  const backend = new ClaudeCodeBackend({
+    binaryPath: instance?.binaryPath,
+    args: instance?.args,
+    configDir: instance?.configDir,
+    env: instance?.env,
+  });
+  try {
+    const result = await backend.probe();
+    return {
+      models: result.models.length,
+      allowance: result.allowance?.status,
+      version: result.version,
+      protocol: result.protocol,
+    };
+  } finally {
+    await backend.dispose().catch(() => {});
+  }
+}
+
+async function defaultProbeAcp(instance: {
+  binaryPath: string;
+  args?: string[];
+  configDir?: string;
+  env?: Record<string, string>;
+}): Promise<DoctorProbeSummary> {
+  const backend = new AcpBackend({
+    binaryPath: instance.binaryPath,
+    args: instance.args,
+    configDir: instance.configDir,
+    env: instance.env,
+  });
+  try {
+    const result = await backend.probe();
+    return {
+      models: result.models.length,
+      allowance: result.allowance?.status,
+      version: result.version,
+      protocol: result.protocol,
+      protocolVersion: result.protocolVersion,
+    };
+  } finally {
+    await backend.dispose().catch(() => {});
+  }
+}
+
 function firstLine(text: string): string {
   const clean = redact(text)
     .split(/\r?\n/)
@@ -178,6 +238,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const readText = deps.readFile ?? ((target: string) => readFile(target, 'utf8'));
   const probeOmp = deps.probeOmp ?? defaultProbeOmp;
   const probeCodex = deps.probeCodex ?? defaultProbeCodex;
+  const probeClaude = deps.probeClaude ?? defaultProbeClaude;
+  const probeAcp = deps.probeAcp ?? defaultProbeAcp;
   const dataDir = options.dataDir ?? join(homedir(), '.phantom');
   const projectRoot = options.projectRoot ?? process.cwd();
   const checks: DoctorCheck[] = [];
@@ -244,12 +306,16 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }
   }
 
-  const [ompVer, codexVer] = await Promise.all([
+  const [ompVer, codexVer, claudeVer, opencodeVer] = await Promise.all([
     exec('omp', ['--version']),
     exec('codex', ['--version']),
+    exec('claude', ['--version']),
+    exec('opencode', ['--version']),
   ]);
   const ompOk = ompVer.code === 0;
   const codexOk = codexVer.code === 0;
+  const claudeOk = claudeVer.code === 0;
+  const opencodeOk = opencodeVer.code === 0;
 
   let ompDetail = ompOk
     ? firstLine(ompVer.stdout) || 'omp available'
@@ -279,21 +345,111 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }
   }
 
-  const anyAgentInstalled = ompOk || codexOk;
+  let claudeDetail = claudeOk
+    ? firstLine(claudeVer.stdout) || 'claude available'
+    : sanitizeOutput(claudeVer.stderr || claudeVer.stdout || 'claude not found');
+  let claudeProbeFailed = false;
+  if (claudeOk && options.probeAgents) {
+    try {
+      const probe = await probeClaude();
+      claudeDetail += `; probe OK (${probe.models} models, auth=${probe.allowance ?? 'unknown'})`;
+    } catch (error) {
+      claudeProbeFailed = true;
+      claudeDetail += `; probe failed (${sanitizeOutput(error instanceof Error ? error.message : String(error))})`;
+    }
+  }
+
+  const configuredHarnesses = (options.harnesses ?? []).filter(
+    (h) => h.enabled && (!h.builtIn || h.driver === 'acp'),
+  );
+  const customChecks: DoctorCheck[] = [];
+  let anyCustomOk = false;
+  const hasExplicitOpencodeAcp = configuredHarnesses.some(
+    (h) => h.driver === 'acp' && (h.binaryPath ?? '').toLowerCase().includes('opencode'),
+  );
+
+  for (const harness of configuredHarnesses) {
+    const bin =
+      harness.binaryPath?.trim() ||
+      (harness.driver === 'acp' ? 'opencode' : harness.driver);
+    const ver = await exec(bin, ['--version']);
+    const installed = ver.code === 0;
+    if (installed) anyCustomOk = true;
+    let detail = installed
+      ? firstLine(ver.stdout) || `${bin} available`
+      : sanitizeOutput(ver.stderr || ver.stdout || `${bin} not found`);
+    let probeFailed = false;
+    if (options.probeAgents && (installed || harness.driver === 'acp')) {
+      try {
+        if (harness.driver === 'acp') {
+          const probe = await probeAcp({
+            binaryPath: bin,
+            args: harness.args ?? ['acp'],
+            configDir: harness.configDir,
+            env: harness.env,
+          });
+          anyCustomOk = true;
+          detail = `${probe.version || detail}; ACP v${probe.protocolVersion ?? 1} handshake OK`;
+        } else if (harness.driver === 'claude') {
+          const probe = await probeClaude(harness);
+          detail += `; probe OK (${probe.models} models, auth=${probe.allowance ?? 'unknown'})`;
+        }
+      } catch (error) {
+        probeFailed = true;
+        detail += `; probe failed (${sanitizeOutput(error instanceof Error ? error.message : String(error))})`;
+      }
+    }
+    customChecks.push({
+      id: `harness-${harness.id}`,
+      label: `Harness: ${harness.name} (${harness.driver})`,
+      status: installed && !probeFailed ? 'pass' : 'warn',
+      detail,
+    });
+  }
+
+  const anyAgentInstalled = ompOk || codexOk || claudeOk || opencodeOk || anyCustomOk;
   checks.push({
     id: 'agent-omp',
     label: 'Agent runtime: omp',
     status: ompOk ? (ompProbeFailed ? 'warn' : 'pass') : anyAgentInstalled ? 'warn' : 'fail',
     detail: ompDetail,
-    ...(!ompOk ? { hint: 'Install omp CLI or rely on Codex backend' } : {}),
+    ...(!ompOk ? { hint: 'Install omp CLI or rely on another installed harness' } : {}),
   });
   checks.push({
     id: 'agent-codex',
     label: 'Agent runtime: codex',
     status: codexOk ? (codexProbeFailed ? 'warn' : 'pass') : anyAgentInstalled ? 'warn' : 'fail',
     detail: codexDetail,
-    ...(!codexOk ? { hint: 'Install Codex CLI or rely on OMP backend' } : {}),
+    ...(!codexOk ? { hint: 'Install Codex CLI or rely on another installed harness' } : {}),
   });
+  if (claudeOk) {
+    checks.push({
+      id: 'agent-claude',
+      label: 'Agent runtime: claude',
+      status: claudeProbeFailed ? 'warn' : 'pass',
+      detail: claudeDetail,
+    });
+  }
+  if (opencodeOk && !hasExplicitOpencodeAcp) {
+    let opencodeDetail = firstLine(opencodeVer.stdout) || 'opencode available';
+    let opencodeProbeFailed = false;
+    if (options.probeAgents) {
+      try {
+        const probe = await probeAcp({ binaryPath: 'opencode', args: ['acp'] });
+        opencodeDetail += `; ACP v${probe.protocolVersion ?? 1} handshake OK (${probe.version ?? 'opencode'})`;
+      } catch (error) {
+        opencodeProbeFailed = true;
+        opencodeDetail += `; ACP probe failed (${sanitizeOutput(error instanceof Error ? error.message : String(error))})`;
+      }
+    }
+    checks.push({
+      id: 'agent-acp-opencode',
+      label: 'Agent runtime: opencode (ACP)',
+      status: opencodeProbeFailed ? 'warn' : 'pass',
+      detail: opencodeDetail,
+    });
+  }
+  checks.push(...customChecks);
 
   const distIndex = join(projectRoot, 'dist', 'index.html');
   const distBuilt = await pathExists(distIndex);
