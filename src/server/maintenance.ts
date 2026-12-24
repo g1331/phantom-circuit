@@ -94,13 +94,27 @@ export class Maintenance {
         observation.authorizationVersionId === rule.id
       )
         continue;
-      if (observation.execution === 'queued' || observation.execution === 'assessing') {
+      if (
+        observation.execution === 'queued' ||
+        observation.execution === 'assessing' ||
+        (observation.execution === 'awaiting_decision' && observation.taskIds.length === 0)
+      ) {
         this.store.put('maintenanceObservation', observation.id, {
           ...observation,
           execution: 'held_stale',
           executionReason: '维护规则已更新，旧版本判断已失效',
           updatedAt: at,
         });
+        if (observation.clarificationId) {
+          const clarification = this.store.get('clarification', observation.clarificationId);
+          if (clarification && clarification.status === 'open' && !clarification.taskId) {
+            this.store.put('clarification', clarification.id, {
+              ...clarification,
+              status: 'cancelled',
+              updatedAt: at,
+            });
+          }
+        }
       }
     }
     // Revalidate in-flight Tasks bound to this rule. Preserve user pauses and terminal history.
@@ -728,6 +742,26 @@ export class Maintenance {
     }
   }
 
+  cancelClarification(clarification: { id: string; sourceMessageId: string; taskId?: string }) {
+    if (clarification.taskId) return;
+    const at = now();
+    for (const observation of this.store.list('maintenanceObservation')) {
+      if (
+        observation.execution === 'awaiting_decision' &&
+        observation.taskIds.length === 0 &&
+        (observation.clarificationId === clarification.id ||
+          observation.messageId === clarification.sourceMessageId)
+      ) {
+        this.store.put('maintenanceObservation', observation.id, {
+          ...observation,
+          execution: 'no_action',
+          executionReason: '用户已取消范围确认',
+          updatedAt: at,
+        });
+      }
+    }
+  }
+
   queueReply(
     observationId: string,
     target: { kind: 'issue' | 'pr'; number: number },
@@ -886,11 +920,11 @@ export class Maintenance {
 
   async retry(repoId: string, observationId: string) {
     const detail = this.detail(repoId, observationId);
-    const retryable = detail.replies.filter(
-      (reply) =>
-        reply.state.status === 'unavailable' &&
-        !this.store.get('operation', `maintenance-reply:${reply.id}`),
-    );
+    const retryable = detail.replies.filter((reply) => {
+      if (reply.state.status !== 'unavailable') return false;
+      const op = this.store.get('operation', `maintenance-reply:${reply.id}`);
+      return !op || op.status === 'failed';
+    });
     if (retryable.length) {
       this.store.transaction(() => {
         for (const reply of retryable) {
@@ -971,9 +1005,17 @@ export class Maintenance {
         }
         try {
           await this.chat(message);
-          if (!this.store.project(message.projectId).admissionPaused) this.settle(message);
+          const latest = this.store.get('message', message.id);
+          if (
+            latest &&
+            ['completed', 'failed'].includes(latest.status ?? '') &&
+            !this.store.project(message.projectId).admissionPaused
+          )
+            this.settle(latest);
         } catch (error) {
-          this.settle(message, error);
+          const latest = this.store.get('message', message.id);
+          if (latest && ['completed', 'failed'].includes(latest.status ?? ''))
+            this.settle(latest, error);
         }
       }
     }

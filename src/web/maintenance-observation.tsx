@@ -263,7 +263,7 @@ export function MaintenanceObservationRow({
                     disabled={busy}
                     onClick={() => void act('retry')}
                   >
-                    {t('maintenance.retryAssessment')}
+                    {t('maintenance.retryReply')}
                   </button>
                 )}
               </div>

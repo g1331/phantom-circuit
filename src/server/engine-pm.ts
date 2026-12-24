@@ -105,37 +105,45 @@ export async function pmTurn(
     task?.issueOrigin || task?.maintenanceOrigin
       ? host.store.get('message', task.sourceMessageId)
       : undefined;
-  if (source?.origin) {
-    host.store.sourceAuthority(source.id, projectId, task?.repoId);
-    if (host.store.project(projectId).admissionPaused) throw new Fault('团队已暂停接收工作', 409);
-  }
-  if (source?.maintenanceOrigin) {
-    host.store.sourceAuthority(source.id, projectId, task?.repoId);
-    host.store.assertMaintenanceAuthority(
-      source.maintenanceOrigin,
-      task ? 'continue' : 'assess',
-      { taskId: task?.id, sourceMessageId: source.id },
-    );
-  }
-  const run =
-    existingRun ??
-    host.store.run('pm', projectId, 'pm', task, {
-      sourceMessageId: source?.id,
-      ...(recoveryItemId ? { recoveryItemId } : {}),
+  let run = existingRun;
+  let draft!: Message;
+  try {
+    if (source?.origin) {
+      host.store.sourceAuthority(source.id, projectId, task?.repoId);
+      if (host.store.project(projectId).admissionPaused) throw new Fault('团队已暂停接收工作', 409);
+    }
+    if (source?.maintenanceOrigin) {
+      host.store.sourceAuthority(source.id, projectId, task?.repoId);
+      host.store.assertMaintenanceAuthority(
+        source.maintenanceOrigin,
+        task ? 'continue' : 'assess',
+        { taskId: task?.id, sourceMessageId: source.id },
+      );
+    }
+    run =
+      existingRun ??
+      host.store.run('pm', projectId, 'pm', task, {
+        sourceMessageId: source?.id,
+        ...(recoveryItemId ? { recoveryItemId } : {}),
+      });
+    const recoveryDraftId = recoveryItemId
+      ? host.store.get('recovery', recoveryItemId)?.draftId
+      : undefined;
+    if (source && ['steer_queued', 'steer_recovering'].includes(source.descriptor?.code ?? ''))
+      host.store.updateMessage(source.id, { runId: run.id, sourceMessageId: source.id });
+    draft = host.store.assistantDraft(projectId, run.id, recoveryDraftId ?? run.id);
+    host.store.updateMessage(draft.id, {
+      runId: run.id,
+      status: 'running',
+      draftStatus: 'running',
+      ...(source?.id ? { sourceMessageId: source.id } : {}),
     });
-  const recoveryDraftId = recoveryItemId
-    ? host.store.get('recovery', recoveryItemId)?.draftId
-    : undefined;
-  if (source && ['steer_queued', 'steer_recovering'].includes(source.descriptor?.code ?? ''))
-    host.store.updateMessage(source.id, { runId: run.id, sourceMessageId: source.id });
-  const draft = host.store.assistantDraft(projectId, run.id, recoveryDraftId ?? run.id);
-  host.store.updateMessage(draft.id, {
-    runId: run.id,
-    status: 'running',
-    draftStatus: 'running',
-    ...(source?.id ? { sourceMessageId: source.id } : {}),
-  });
-  pmTrigger(host, run, trigger, source, content);
+    pmTrigger(host, run, trigger, source, content);
+  } catch (error) {
+    if (run && ['running', 'waiting'].includes(host.store.get('run', run.id)?.status ?? ''))
+      host.store.finishRun(run.id, 'failed', redact(String(error)));
+    throw error;
+  }
   let draftText = draft.content;
   let draftTimer: NodeJS.Timeout | undefined;
   return host

@@ -3,11 +3,13 @@ import { test } from 'node:test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { devFixture } from './dev-fixture.ts';
+import { devFixture, hang, until } from './dev-fixture.ts';
 import { seedGitRepo } from './git-fixture.ts';
 import { Codex } from '../src/server/codex.ts';
 import { Engine } from '../src/server/engine.ts';
 import { GitHub, type GhResult } from '../src/server/github.ts';
+import { GitHubFollowUps } from '../src/server/github-follow-ups.ts';
+import { FollowUps } from '../src/server/follow-ups.ts';
 import { Store } from '../src/server/store.ts';
 import { Workspaces } from '../src/server/workspaces.ts';
 import type { Task } from '../src/shared/types.ts';
@@ -941,5 +943,745 @@ test('uncertain maintenance reply uses Operation ledger to prevent duplicate pos
     await engine.stop();
     base.store.close();
     await rm(base.root, { recursive: true, force: true });
+  }
+});
+
+test('active Review abort by user pause or rule downgrade preserves holds with zero spurious Incidents', async () => {
+  const base = await devFixture('phantom-m3-review-abort-');
+  base.store.control(base.task.id, 'cancel');
+  const issue1 = remoteIssuePayload({ number: 91 });
+  const issue2 = remoteIssuePayload({ number: 92 });
+  let reviewStarted = 0;
+
+  class ReviewGH extends GitHub {
+    override async gh(args: string[]): Promise<GhResult> {
+      if (args[1].includes('/issues?'))
+        return { stdout: JSON.stringify([issue1, issue2]), stderr: '', code: 0 };
+      return { stdout: '[]', stderr: '', code: 0 };
+    }
+  }
+  class HangingReviewModel extends Codex {
+    options?: Parameters<Codex['thread']>[0];
+    override async start() {}
+    override async stop() {}
+    override async thread(options: Parameters<Codex['thread']>[0]) {
+      this.options = options;
+      return 'rev';
+    }
+    override async turn(_t: string, _p: string, _pr: unknown, signal?: AbortSignal) {
+      reviewStarted++;
+      return hang(signal);
+    }
+  }
+  const engine = new Engine(
+    base.store,
+    new ReviewGH(base.store),
+    new Workspaces(join(base.root, 'ws'), base.store),
+    base.root,
+    () => new HangingReviewModel(),
+  );
+  try {
+    const rule = engine.maintenance.save(base.repo.id, {
+      expectedVersion: 0,
+      name: 'Review hold rule',
+      mode: 'auto',
+      kind: 'issue',
+      selector: 'ready-for-agent',
+      minimumAgeMinutes: 0,
+      scope: 'Scoped',
+    });
+    await engine.maintenance.refresh(base.repo.id);
+    const observations = engine.maintenance.page(base.repo.id).observations;
+    assert.equal(observations.length, 2);
+
+    const makeReviewTask = async (obsId: string, title: string) => {
+      const msg = engine.maintenance.dispatchMessage(obsId)!;
+      const task = base.store.createTask({
+        projectId: base.project.id,
+        repoId: base.repo.id,
+        sourceMessageId: msg.id,
+        title,
+        spec: 'Fix',
+        acceptance: ['Done'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+      });
+      const ws = new Workspaces(join(base.root, 'ws'), base.store);
+      const mirror = await ws.mirror(base.repo);
+      const head = (await ws.git(mirror, ['rev-parse', 'refs/remotes/origin/main'])).trim();
+      base.store.updateTask(task.id, {
+        stage: 'reviewing',
+        head,
+        base: head,
+        pr: 10,
+        tests: [{ command: 'node -e 0', exitCode: 0, output: '', at: OLD, head }],
+      });
+      return base.store.task(task.id);
+    };
+
+    const userPaused = await makeReviewTask(
+      observations.find((o) => o.candidate.issue === 91)!.id,
+      'Review user pause',
+    );
+    const ruleDowngraded = await makeReviewTask(
+      observations.find((o) => o.candidate.issue === 92)!.id,
+      'Review rule downgrade',
+    );
+
+    // Launch both Review Runs via start() + tick().
+    await engine.start();
+    await engine.tick();
+    await until(() => reviewStarted === 2, 'both reviews started');
+
+    // (a) User individually pauses Task #91 while Review is active -> must keep pausedByUser=true and zero Incidents!
+    engine.control(userPaused.id, 'pause', { source: 'user', reason: 'task_pause' });
+    await until(
+      () => !base.store.activeRuns().some((r) => r.taskId === userPaused.id),
+      'user-paused review stopped',
+    );
+    assert.equal(base.store.task(userPaused.id).control, 'paused');
+    assert.equal(base.store.task(userPaused.id).pausedByUser, true);
+    assert.equal(
+      base.store.list('incident').filter((i) => i.taskId === userPaused.id).length,
+      0,
+      'user pause during active Review must not create an Incident',
+    );
+
+    // (b) Rule downgrade while Task #92 Review is active -> must preserve maintenance hold and zero Incidents!
+    engine.maintenance.save(
+      base.repo.id,
+      {
+        expectedVersion: 1,
+        name: 'Review hold rule',
+        mode: 'observe',
+        kind: 'issue',
+        selector: 'ready-for-agent',
+        minimumAgeMinutes: 0,
+        scope: 'Scoped',
+      },
+      rule.ruleId,
+    );
+    await until(
+      () => !base.store.activeRuns().some((r) => r.taskId === ruleDowngraded.id),
+      'downgraded review stopped',
+    );
+    const liveDowngraded = base.store.task(ruleDowngraded.id);
+    assert.equal(liveDowngraded.control, 'paused');
+    assert.equal(liveDowngraded.pausedByUser, false);
+    assert.match(liveDowngraded.blockedDescriptor?.code ?? '', /^maintenance_/);
+    assert.equal(
+      base.store.list('incident').filter((i) => i.taskId === ruleDowngraded.id).length,
+      0,
+      'rule downgrade during active Review must not create an Incident',
+    );
+  } finally {
+    await engine.stop();
+    base.store.close();
+    await rm(base.root, { recursive: true, force: true });
+  }
+});
+
+test('team resume never lifts individual user pause on pending maintenance RecoveryItem', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'phantom-m3-team-resume-'));
+  const file = join(root, 'state.sqlite');
+  const sourceIssue = remoteIssuePayload({ number: 93 });
+  try {
+    const { source } = await seedGitRepo(root, { 'index.cjs': 'module.exports = 1;\n' });
+    const store1 = new Store(file);
+    let projectId = '';
+    let taskId = '';
+    const engine1 = new Engine(
+      store1,
+      new (class extends GitHub {
+        override async gh(args: string[]): Promise<GhResult> {
+          if (args[1].includes('/issues?'))
+            return { stdout: JSON.stringify([sourceIssue]), stderr: '', code: 0 };
+          return { stdout: '[]', stderr: '', code: 0 };
+        }
+      })(store1),
+      new Workspaces(join(root, 'ws'), store1),
+      root,
+    );
+    try {
+      const project = store1.createProject('TeamResume', '');
+      projectId = project.id;
+      store1.saveProjectAgentSelection(project.id, { mode: 'override', agent: 'codex' });
+      const repo = store1.createRepo({
+        projectId: project.id,
+        name: 'repo',
+        path: source,
+        github: 'fixture/source',
+        defaultBranch: 'main',
+        authorized: true,
+      });
+      store1.patchRepo(repo.id, { enabled: true });
+      engine1.maintenance.save(repo.id, {
+        expectedVersion: 0,
+        name: 'Team resume rule',
+        mode: 'auto',
+        kind: 'issue',
+        selector: 'ready-for-agent',
+        minimumAgeMinutes: 0,
+        scope: 'Scoped',
+      });
+      await engine1.maintenance.refresh(repo.id);
+      const obs = engine1.maintenance.page(repo.id).observations[0];
+      const msg = engine1.maintenance.dispatchMessage(obs.id)!;
+      const task = store1.createTask({
+        projectId: project.id,
+        repoId: repo.id,
+        sourceMessageId: msg.id,
+        title: 'Task #93',
+        spec: 'Fix',
+        acceptance: ['Done'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+      });
+      taskId = task.id;
+      store1.updateTask(task.id, { stage: 'developing' });
+      const devRun = store1.run('dev', project.id, task.profile, store1.task(task.id));
+      store1.finishRun(devRun.id, 'interrupted');
+      // Team admission is paused before restart so RecoveryItem stays pending after startup.
+      store1.put('project', project.id, { ...store1.project(project.id), admissionPaused: true });
+    } finally {
+      await engine1.stop();
+      store1.close();
+    }
+
+    const store2 = new Store(file);
+    const engine2 = new Engine(
+      store2,
+      new GitHub(store2),
+      new Workspaces(join(root, 'ws'), store2),
+      root,
+      () => {
+        throw new Error('Must not run model on individually paused Task');
+      },
+    );
+    try {
+      await engine2.start();
+      assert.ok(
+        store2.list('recovery').some((r) => r.taskId === taskId && r.status === 'pending'),
+        'RecoveryItem should remain pending while admissionPaused is true',
+      );
+      // User now individually pauses the Task before calling team resume.
+      engine2.control(taskId, 'pause', { source: 'user', reason: 'task_pause' });
+      assert.equal(store2.task(taskId).pausedByUser, true);
+
+      await engine2.team(projectId, 'resume');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(store2.project(projectId).admissionPaused, false);
+      assert.equal(store2.task(taskId).control, 'paused');
+      assert.equal(store2.task(taskId).pausedByUser, true);
+    } finally {
+      await engine2.stop();
+      store2.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('follow-up reply enforces maintenance authority; awaiting_decision clears on rule update or cancel', async () => {
+  const base = await devFixture('phantom-m3-followup-clarify-');
+  base.store.control(base.task.id, 'cancel');
+  const issue94 = remoteIssuePayload({ number: 94 });
+  const issue95 = remoteIssuePayload({ number: 95 });
+  const issue96 = remoteIssuePayload({ number: 96 });
+  const writes: string[] = [];
+
+  class GuardGH extends GitHub {
+    override async gh(args: string[]): Promise<GhResult> {
+      const method = args[args.indexOf('--method') + 1] ?? 'GET';
+      if (method !== 'GET') writes.push(`${method} ${args[1]}`);
+      if (args[1].includes('/issues?'))
+        return { stdout: JSON.stringify([issue94, issue95, issue96]), stderr: '', code: 0 };
+      if (args[1] === 'user')
+        return { stdout: JSON.stringify({ id: 7, login: 'host', type: 'User' }), stderr: '', code: 0 };
+      return { stdout: '[]', stderr: '', code: 0 };
+    }
+  }
+  const gh = new GuardGH(base.store);
+  const engine = new Engine(
+    base.store,
+    gh,
+    new Workspaces(join(base.root, 'ws'), base.store),
+    base.root,
+  );
+  try {
+    const rule = engine.maintenance.save(base.repo.id, {
+      expectedVersion: 0,
+      name: 'Followup & clarify rule',
+      mode: 'auto',
+      kind: 'issue',
+      selector: 'ready-for-agent',
+      minimumAgeMinutes: 0,
+      scope: 'Scoped',
+    });
+    await engine.maintenance.refresh(base.repo.id);
+    const observations = engine.maintenance.page(base.repo.id).observations;
+    const obs94 = observations.find((o) => o.candidate.issue === 94)!;
+    const obs95 = observations.find((o) => o.candidate.issue === 95)!;
+    const obs96 = observations.find((o) => o.candidate.issue === 96)!;
+
+    // 1. Follow-up reply on Task #94 must respect rule downgrade and admissionPaused.
+    const msg94 = engine.maintenance.dispatchMessage(obs94.id)!;
+    const task94 = base.store.createTask({
+      projectId: base.project.id,
+      repoId: base.repo.id,
+      sourceMessageId: msg94.id,
+      title: 'Task #94',
+      spec: 'Fix',
+      acceptance: ['Done'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    const followUp = new FollowUps(base.store).receive(task94.id, {
+      source: 'github',
+      kind: 'comment',
+      nativeId: 'fu-94',
+      revision: '1',
+      author: 'human',
+      body: 'Question on #94',
+      replyIssue: 94,
+    });
+    base.store.put('followUp', followUp.id, {
+      ...followUp,
+      status: 'resolved',
+      disposition: { action: 'ignore', reason: 'Already handled.', at: OLD },
+      reply: { status: 'pending' },
+    });
+
+    // 2. Observation #95 enters awaiting_decision -> cancelling clarification settles it out of competing state.
+    const msg95 = engine.maintenance.dispatchMessage(obs95.id)!;
+    const clarify95 = base.store.createClarification({
+      projectId: base.project.id,
+      sourceMessageId: msg95.id,
+      sourceIntent: 'implement',
+      questions: [{ id: 'q1', question: 'Confirm scope for #95?' }],
+    });
+    engine.maintenance.settle(msg95);
+    assert.equal(engine.maintenance.detail(base.repo.id, obs95.id).observation.execution, 'awaiting_decision');
+    engine.cancelClarification(base.project.id, clarify95.id);
+    assert.equal(engine.maintenance.detail(base.repo.id, obs95.id).observation.execution, 'no_action');
+
+    // 3. Observation #96 enters awaiting_decision -> editing rule (v1 -> v2) marks it held_stale and unblocks v2!
+    const msg96 = engine.maintenance.dispatchMessage(obs96.id)!;
+    const clarify96 = base.store.createClarification({
+      projectId: base.project.id,
+      sourceMessageId: msg96.id,
+      sourceIntent: 'implement',
+      questions: [{ id: 'q2', question: 'Confirm scope for #96?' }],
+    });
+    engine.maintenance.settle(msg96);
+    assert.equal(engine.maintenance.detail(base.repo.id, obs96.id).observation.execution, 'awaiting_decision');
+
+    // Downgrade rule to observe -> #96 becomes held_stale & open clarification cancelled; follow-up reply held!
+    engine.maintenance.save(
+      base.repo.id,
+      {
+        expectedVersion: 1,
+        name: 'Followup & clarify rule',
+        mode: 'observe',
+        kind: 'issue',
+        selector: 'ready-for-agent',
+        minimumAgeMinutes: 0,
+        scope: 'Scoped',
+      },
+      rule.ruleId,
+    );
+    assert.equal(engine.maintenance.detail(base.repo.id, obs96.id).observation.execution, 'held_stale');
+    assert.equal(base.store.get('clarification', clarify96.id)?.status, 'cancelled');
+
+    // GitHubFollowUps.reply(id, false) must NOT write after downgrade and must keep reply.status === 'pending'.
+    await new GitHubFollowUps(base.store, gh).reply(followUp.id, false);
+    assert.equal(writes.length, 0);
+    assert.equal(base.store.get('followUp', followUp.id)?.reply?.status, 'pending');
+    // Explicit retry must reject with maintenance_rule_downgraded without writing.
+    await assert.rejects(() => new GitHubFollowUps(base.store, gh).reply(followUp.id, true), /自动模式/);
+    assert.equal(writes.length, 0);
+
+    // Upgrade rule back to auto (v3) -> #96 is NOT deadlocked and queues cleanly under v3!
+    const v3 = engine.maintenance.save(
+      base.repo.id,
+      {
+        expectedVersion: 2,
+        name: 'Followup & clarify rule',
+        mode: 'auto',
+        kind: 'issue',
+        selector: 'ready-for-agent',
+        minimumAgeMinutes: 0,
+        scope: 'Scoped',
+      },
+      rule.ruleId,
+    );
+    await engine.maintenance.refresh(base.repo.id);
+    const obs96v3 = engine.maintenance
+      .page(base.repo.id)
+      .observations.find((o) => o.candidate.issue === 96 && o.authorizationVersionId === v3.id);
+    assert.ok(obs96v3);
+    assert.equal(obs96v3.execution, 'queued');
+
+    // Team admission pause must also block GitHubFollowUps.reply without writing or corrupting status.
+    base.store.put('project', base.project.id, { ...base.store.project(base.project.id), admissionPaused: true });
+    await new GitHubFollowUps(base.store, gh).reply(followUp.id, false);
+    assert.equal(writes.length, 0);
+    assert.equal(base.store.get('followUp', followUp.id)?.reply?.status, 'pending');
+  } finally {
+    await engine.stop();
+    base.store.close();
+    await rm(base.root, { recursive: true, force: true });
+  }
+});
+
+test('shutdown preserves queued assessment; reconcileReply adopts remote comment; failed 4xx reply retries; M1 intake takes precedence', async () => {
+  const base = await devFixture('phantom-m3-misc-regressions-');
+  base.store.control(base.task.id, 'cancel');
+  const issue97 = remoteIssuePayload({ number: 97 });
+  const issue98 = remoteIssuePayload({ number: 98 });
+  const issue99 = remoteIssuePayload({
+    number: 99,
+    body: '/phantom Explicit M1 request should own this Issue.',
+  });
+  let mode97: 'lose_present' | 'reject_4xx' | 'ok' = 'lose_present';
+  let postCount97 = 0;
+  let postCount98 = 0;
+  const comments97: { id: number; body: string; html_url: string; user: { id: number; login: string; type: string } }[] = [];
+  const comments98: { id: number; body: string; html_url: string; user: { id: number; login: string; type: string } }[] = [];
+
+  class MixedGH extends GitHub {
+    override async gh(args: string[], input?: string): Promise<GhResult> {
+      const endpoint = args[1];
+      const method = args[args.indexOf('--method') + 1] ?? 'GET';
+      const body: Record<string, unknown> = input ? JSON.parse(input) : {};
+      if (endpoint === 'user')
+        return { stdout: JSON.stringify({ id: 7, login: 'host', type: 'User' }), stderr: '', code: 0 };
+      if (endpoint.includes('/issues?'))
+        return { stdout: JSON.stringify([issue97, issue98, issue99]), stderr: '', code: 0 };
+      if (endpoint.includes('/issues/97/comments') && method === 'GET')
+        return { stdout: JSON.stringify(comments97), stderr: '', code: 0 };
+      if (endpoint.endsWith('/issues/97/comments') && method === 'POST') {
+        postCount97++;
+        const c = {
+          id: 970 + postCount97,
+          body: String(body.body),
+          html_url: `${issue97.html_url}#issuecomment-${970 + postCount97}`,
+          user: { id: 7, login: 'host', type: 'User' },
+        };
+        // Remote PERSISTED the comment, then response was lost!
+        comments97.push(c);
+        if (mode97 === 'lose_present') throw new Error('Lost HTTP response after commit');
+        return { stdout: JSON.stringify(c), stderr: '', code: 0 };
+      }
+      if (endpoint.includes('/issues/98/comments') && method === 'GET')
+        return { stdout: JSON.stringify(comments98), stderr: '', code: 0 };
+      if (endpoint.endsWith('/issues/98/comments') && method === 'POST') {
+        postCount98++;
+        if (postCount98 === 1) {
+          throw new Error('gh (1): Validation Failed (HTTP 422)');
+        }
+        const c = {
+          id: 980 + postCount98,
+          body: String(body.body),
+          html_url: `${issue98.html_url}#issuecomment-${980 + postCount98}`,
+          user: { id: 7, login: 'host', type: 'User' },
+        };
+        comments98.push(c);
+        return { stdout: JSON.stringify(c), stderr: '', code: 0 };
+      }
+      return { stdout: '{}', stderr: '', code: 0 };
+    }
+  }
+
+  let pmTurnStarted!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    pmTurnStarted = resolve;
+  });
+  class SlowPM extends Codex {
+    override async start() {}
+    override async stop() {}
+    override async thread() {
+      return 'pm-slow';
+    }
+    override async turn(_t: string, _p: string, _pr: unknown, signal?: AbortSignal) {
+      pmTurnStarted();
+      return hang(signal);
+    }
+  }
+
+  const engine = new Engine(
+    base.store,
+    new MixedGH(base.store),
+    new Workspaces(join(base.root, 'ws'), base.store),
+    base.root,
+    () => new SlowPM(),
+  );
+  try {
+    // Enable M1 explicit intake source for /phantom so #99 is owned by M1, NOT M3 auto!
+    base.store.put('intakeSource', base.repo.id, {
+      id: base.repo.id,
+      projectId: base.project.id,
+      repoId: base.repo.id,
+      kind: 'github.issues',
+      enabled: true,
+      command: '/phantom',
+      allowedActors: [{ id: 77, login: 'external-human', kind: 'user' }],
+      since: OLD,
+      version: 1,
+      health: { status: 'healthy', checkedAt: OLD },
+      createdAt: OLD,
+      updatedAt: OLD,
+    });
+    engine.maintenance.save(base.repo.id, {
+      expectedVersion: 0,
+      name: 'Misc rule',
+      mode: 'auto',
+      kind: 'issue',
+      selector: 'ready-for-agent',
+      minimumAgeMinutes: 0,
+      scope: 'Scoped',
+    });
+    await engine.maintenance.refresh(base.repo.id);
+    const observations = engine.maintenance.page(base.repo.id).observations;
+    const obs97 = observations.find((o) => o.candidate.issue === 97)!;
+    const obs98 = observations.find((o) => o.candidate.issue === 98)!;
+    const obs99 = observations.find((o) => o.candidate.issue === 99)!;
+
+    // Explicit M1 /phantom Issue #99 must stay observation_only (not queued by M3 auto)!
+    assert.equal(obs99.wouldAccept, false);
+    assert.equal(obs99.execution, 'observation_only');
+
+    // (1) Reconcile adopting an already-posted remote comment (#97): 0 extra POSTs!
+    const msg97 = engine.maintenance.dispatchMessage(obs97.id)!;
+    const task97 = base.store.createTask({
+      projectId: base.project.id,
+      repoId: base.repo.id,
+      sourceMessageId: msg97.id,
+      title: 'Task #97',
+      spec: 'Fix',
+      acceptance: ['Done'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    base.store.updateTask(task97.id, {
+      stage: 'done',
+      completion: { source: 'host', head: 'h97', base: 'b97', completedAt: OLD },
+    });
+    engine.maintenance.outcome(base.store.task(task97.id), 'Reply for #97.');
+    const reply97 = engine.maintenance.detail(base.repo.id, obs97.id).replies[0];
+    await engine.maintenance.sendReply(reply97.id);
+    assert.equal(postCount97, 1);
+    assert.equal(engine.maintenance.detail(base.repo.id, obs97.id).replies[0].state.status, 'uncertain');
+    // Reconcile finds the already-posted comment and adopts it with ZERO additional POST!
+    const adopted = await engine.maintenance.reconcileReply(base.repo.id, obs97.id);
+    assert.equal(postCount97, 1, 'reconcileReply must adopt existing remote comment with 0 extra POSTs');
+    assert.equal(adopted.replies[0].state.status, 'sent');
+
+    // (2) Definite 4xx rejection on reply (#98) sets operation='failed', reply='unavailable', and retry() succeeds!
+    const msg98 = engine.maintenance.dispatchMessage(obs98.id)!;
+    const task98 = base.store.createTask({
+      projectId: base.project.id,
+      repoId: base.repo.id,
+      sourceMessageId: msg98.id,
+      title: 'Task #98',
+      spec: 'Fix',
+      acceptance: ['Done'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    base.store.updateTask(task98.id, {
+      stage: 'done',
+      completion: { source: 'host', head: 'h98', base: 'b98', completedAt: OLD },
+    });
+    engine.maintenance.outcome(base.store.task(task98.id), 'Reply for #98.');
+    const reply98 = engine.maintenance.detail(base.repo.id, obs98.id).replies[0];
+    await engine.maintenance.sendReply(reply98.id);
+    assert.equal(postCount98, 1);
+    assert.equal(base.store.get('operation', `maintenance-reply:${reply98.id}`)?.status, 'failed');
+    assert.equal(engine.maintenance.detail(base.repo.id, obs98.id).replies[0].state.status, 'unavailable');
+    const retried = await engine.maintenance.retry(base.repo.id, obs98.id);
+    assert.equal(postCount98, 2);
+    assert.equal(retried.replies[0].state.status, 'sent');
+
+    // (3) Clean shutdown (engine.stop()) while an assessment is in-flight must NOT mark it 'unavailable'!
+    const issue100 = remoteIssuePayload({ number: 100 });
+    engine.github.readMaintenanceCandidates = async () => [
+      {
+        id: `${base.repo.id}:issue:10000:rev`,
+        repoId: base.repo.id,
+        projectId: base.project.id,
+        kind: 'issue',
+        nativeId: '10000',
+        candidateKey: `${base.repo.id}:issue:10000`,
+        nodeId: 'I_auto_100',
+        databaseId: 10000,
+        revision: 'rev',
+        title: issue100.title,
+        body: issue100.body,
+        url: issue100.html_url,
+        sourceAt: OLD,
+        observedAt: OLD,
+        selectorValues: ['ready-for-agent'],
+        ageMinutes: 60,
+        issue: 100,
+        pullRequests: [],
+        selfGenerated: false,
+        actor: { id: 77, login: 'external-human', kind: 'user' },
+        evidence: issue100,
+      },
+    ];
+    await engine.maintenance.refresh(base.repo.id);
+    const obs100 = engine.maintenance
+      .page(base.repo.id)
+      .observations.find((o) => o.candidate.issue === 100)!;
+    const pumpJob = engine.maintenance.pump(false);
+    await startedPromise;
+    await engine.stop();
+    await pumpJob;
+    assert.equal(
+      engine.maintenance.detail(base.repo.id, obs100.id).observation.execution,
+      'assessing',
+      'clean shutdown must keep in-flight assessment recoverable instead of corrupting to unavailable',
+    );
+  } finally {
+    await engine.stop();
+    base.store.close();
+    await rm(base.root, { recursive: true, force: true });
+  }
+});
+
+test('downgraded rule prevents orphaned PM incident recovery runs and validation_recovery loops', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'phantom-m3-incident-hold-'));
+  const file = join(root, 'state.sqlite');
+  const sourceIssue = remoteIssuePayload({ number: 101 });
+  try {
+    const { source } = await seedGitRepo(root, { 'index.cjs': 'module.exports = 1;\n' });
+    const store1 = new Store(file);
+    let taskId = '';
+    const engine1 = new Engine(
+      store1,
+      new (class extends GitHub {
+        override async gh(args: string[]): Promise<GhResult> {
+          if (args[1].includes('/issues?'))
+            return { stdout: JSON.stringify([sourceIssue]), stderr: '', code: 0 };
+          return { stdout: '[]', stderr: '', code: 0 };
+        }
+      })(store1),
+      new Workspaces(join(root, 'ws'), store1),
+      root,
+    );
+    try {
+      const project = store1.createProject('IncidentHold', '');
+      store1.saveProjectAgentSelection(project.id, { mode: 'override', agent: 'codex' });
+      const repo = store1.createRepo({
+        projectId: project.id,
+        name: 'repo',
+        path: source,
+        github: 'fixture/source',
+        defaultBranch: 'main',
+        authorized: true,
+      });
+      store1.patchRepo(repo.id, { enabled: true });
+      const rule = engine1.maintenance.save(repo.id, {
+        expectedVersion: 0,
+        name: 'Incident hold rule',
+        mode: 'auto',
+        kind: 'issue',
+        selector: 'ready-for-agent',
+        minimumAgeMinutes: 0,
+        scope: 'Scoped',
+      });
+      await engine1.maintenance.refresh(repo.id);
+      const obs = engine1.maintenance.page(repo.id).observations[0];
+      const msg = engine1.maintenance.dispatchMessage(obs.id)!;
+      const task = store1.createTask({
+        projectId: project.id,
+        repoId: repo.id,
+        sourceMessageId: msg.id,
+        title: 'Task #101',
+        spec: 'Fix',
+        acceptance: ['Done'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+      });
+      taskId = task.id;
+      const incident = store1.createIncident({
+        projectId: project.id,
+        taskId: task.id,
+        phase: 'validation',
+        message: 'Validation failed',
+      });
+      const oldPmRun = store1.run('pm', project.id, 'pm', store1.task(task.id), {
+        incidentId: incident.id,
+        incidentPhase: 'validation_recovery',
+      });
+      store1.finishRun(oldPmRun.id, 'interrupted');
+      const oldOncallRun = store1.run('dev', project.id, task.profile, store1.task(task.id), {
+        incidentId: incident.id,
+        incidentPhase: 'validation',
+      });
+      store1.updateIncident(incident.id, { status: 'assessing', assessmentRunId: oldOncallRun.id });
+      store1.finishRun(oldOncallRun.id, 'paused');
+
+      // Downgrade rule to observe before restart.
+      engine1.maintenance.save(
+        repo.id,
+        {
+          expectedVersion: 1,
+          name: 'Incident hold rule',
+          mode: 'observe',
+          kind: 'issue',
+          selector: 'ready-for-agent',
+          minimumAgeMinutes: 0,
+          scope: 'Scoped',
+        },
+        rule.ruleId,
+      );
+    } finally {
+      await engine1.stop();
+      store1.close();
+    }
+
+    const store2 = new Store(file);
+    let modelLaunched = 0;
+    const engine2 = new Engine(
+      store2,
+      new GitHub(store2),
+      new Workspaces(join(root, 'ws'), store2),
+      root,
+      () => {
+        modelLaunched++;
+        throw new Error('Must not launch PM or oncall model runs after rule downgrade');
+      },
+    );
+    try {
+      await engine2.start();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(modelLaunched, 0);
+      assert.equal(
+        store2.activeRuns().length,
+        0,
+        'no orphaned running PM/oncall Runs may remain after restart under downgraded rule',
+      );
+      assert.equal(store2.task(taskId).control, 'paused');
+      assert.equal(store2.task(taskId).pausedByUser, false);
+    } finally {
+      await engine2.stop();
+      store2.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

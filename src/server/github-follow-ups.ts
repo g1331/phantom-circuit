@@ -169,8 +169,36 @@ export class GitHubFollowUps {
     if (!retry && input.reply?.status !== 'pending') return;
     const task = this.store.task(input.taskId);
     if (input.disposition.action === 'rework' && task.stage !== 'done') return;
-    const repo = this.store.repo(task.repoId);
-    if (!repo.authorized) throw new Fault('仓库尚未授权外部写入', 403);
+    const assertReplyAllowed = () => {
+      const liveTask = this.store.task(input.taskId);
+      const liveRepo = this.store.repo(liveTask.repoId);
+      if (!liveRepo.authorized) throw new Fault('仓库尚未授权外部写入', 403);
+      if (
+        (liveTask.issueOrigin || liveTask.maintenanceOrigin) &&
+        this.store.project(liveTask.projectId).admissionPaused
+      )
+        throw new Fault('团队已暂停接收工作', 409, {
+          code: 'maintenance_admission_paused',
+          detail: '团队已暂停接收工作',
+        });
+      if (liveTask.maintenanceOrigin)
+        this.store.assertMaintenanceAuthority(liveTask.maintenanceOrigin, 'external_write', {
+          taskId: liveTask.id,
+        });
+      return liveRepo;
+    };
+    let repo: ReturnType<Store['repo']>;
+    try {
+      repo = assertReplyAllowed();
+    } catch (error) {
+      if (retry) throw error;
+      if (
+        error instanceof Fault &&
+        (error.status === 403 || !!error.descriptor?.code?.startsWith('maintenance_'))
+      )
+        return;
+      throw error;
+    }
     const marker = `<!-- phantom-followup:${id} -->`;
     const endpoint = `repos/${repo.github}/issues/${input.replyIssue}/comments`;
     const delivered = input.disposition.action === 'rework';
@@ -226,10 +254,12 @@ export class GitHubFollowUps {
         `followup-reply:${id}`,
         'followup-reply',
         lookup,
-        () =>
-          this.github.api<{ html_url: string }>(endpoint, 'POST', {
+        () => {
+          assertReplyAllowed();
+          return this.github.api<{ html_url: string }>(endpoint, 'POST', {
             body,
-          }),
+          });
+        },
         id,
       );
       this.store.put('followUp', id, {

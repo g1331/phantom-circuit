@@ -302,7 +302,7 @@ export async function checkMaintenanceRules(
       // Navigate from the maintenance observation directly to the linked Task page.
       await autoObsRow.getByRole('link', { name: 'Auto fix installation docs', exact: true }).click();
       await page.getByRole('heading', { name: 'Auto fix installation docs', exact: true }).waitFor();
-      await page.getByText('正在加载面板...').waitFor({ state: 'hidden' });
+      await page.getByText('正在加载面板…').waitFor({ state: 'hidden' });
       const taskPageText = await page.locator('main').innerText();
       assert.match(taskPageText, /GitHub Issue #201/);
       assert.match(taskPageText, /Documentation auto · v1/);

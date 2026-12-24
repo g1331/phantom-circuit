@@ -1136,6 +1136,10 @@ export class GitHub {
   }
   async publishPR(task: Task): Promise<PullState> {
     this.store.assertTaskExecutable(task.id);
+    if (task.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+        taskId: task.id,
+      });
     const repo = this.store.repo(task.repoId);
     this.authorize(repo);
     this.assertTaskBranch(task);
@@ -1145,6 +1149,11 @@ export class GitHub {
       () => this.findTaskPR(task),
       () => {
         this.store.assertTaskExecutable(task.id);
+        const live = this.store.task(task.id);
+        if (live.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(live.maintenanceOrigin, 'external_write', {
+            taskId: live.id,
+          });
         return this.api(`repos/${repo.github}/pulls`, 'POST', {
           title: pullRequestTitle(task),
           head: task.branch,
@@ -1172,6 +1181,11 @@ export class GitHub {
     const read = async () => {
       const pr = await this.pull(task);
       this.store.assertTaskExecutable(task.id);
+      const live = this.store.task(task.id);
+      if (live.maintenanceOrigin)
+        this.store.assertMaintenanceAuthority(live.maintenanceOrigin, 'external_write', {
+          taskId: live.id,
+        });
       if (
         pr.number !== task.pr ||
         pr.head.sha !== task.head ||
@@ -1716,6 +1730,10 @@ export class GitHub {
   }
   async reviewComment(task: Task, review: ReviewResult) {
     this.store.assertTaskExecutable(task.id);
+    if (task.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
+        taskId: task.id,
+      });
     const repo = this.store.repo(task.repoId);
     this.authorize(repo);
     const marker = `<!-- phantom-review:${task.id}:${review.head}:${review.base}:${review.axis} -->`;
@@ -1728,6 +1746,11 @@ export class GitHub {
         ),
       () => {
         this.store.assertTaskExecutable(task.id);
+        const live = this.store.task(task.id);
+        if (live.maintenanceOrigin)
+          this.store.assertMaintenanceAuthority(live.maintenanceOrigin, 'external_write', {
+            taskId: live.id,
+          });
         return this.api(`repos/${repo.github}/issues/${task.pr}/comments`, 'POST', {
           body: `${marker}\n## ${{ standards: 'Standards', spec: 'Spec', primary: 'Comprehensive Review', secondary: 'Independent Risk Review' }[review.axis]}\n${review.approved ? 'Pass' : 'Changes requested'}\n\n${review.summary}\n${review.findings.map((x) => `- ${x}`).join('\n')}\n\nReviewed head: ${review.head}; base: ${review.base}. AI review evidence; not a GitHub approval.`,
         });
