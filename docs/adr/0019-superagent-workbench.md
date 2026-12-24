@@ -352,10 +352,26 @@ Issue rules saved in `auto` mode now execute through the existing `Store`, `Engi
   `hasImportedIssue` preserve PR #116 no-Issue support so default-branch CI auto-repair (`#109`)
   plugs into the same boundaries without refactoring.
 
-Live isolated Issue acceptance evidence (pending execution on an isolated acceptance branch):
-will record the isolated test Issue, linked PR, fixed-revision merge commit, preserved source
-body check, confirmed single original-Issue reply URL, and rule-downgrade/pause verification in
-this section once `@coordinator`'s isolated live GitHub acceptance completes.
+Live isolated Issue acceptance evidence: ran in an isolated temporary Store/workspace instance
+against `g1331/phantom-circuit` targeting `acceptance/m3-issue-auto` (preserving the user's
+running service, `C:\Users\admin\.phantom`, and `master`):
+
+- An `observe` rule (`ready-for-agent`) collected open Issues with zero Tasks, Runs, or outbound
+  GitHub Operations.
+- An `auto` rule (`m3-auto-acceptance`, v1 `8e9543d0-e199-4277-84e5-9640f40c656e`) admitted real
+  human-authored [Issue #121](https://github.com/g1331/phantom-circuit/issues/121) using real
+  Codex models (`pm`: `gpt-6.2-sol`, `dev`: `gpt-6.2-sol`, independent `review`: `gpt-6.2-astra`),
+  creating one Task bound directly to `#121` with its original authored body preserved and zero
+  duplicate Issue creation.
+- Implementation produced [PR #122](https://github.com/g1331/phantom-circuit/pull/122) at fixed
+  revision `ab866a426f0d88c032ce502166692843082d9c50`, passed local validation, real GitHub
+  Actions (`m3-issue-real-acceptance`), and independent fixed-revision review, and host
+  squash-merged into `acceptance/m3-issue-auto` (`7a517a97240d3ce6ff2c4199ff7b3a1d4e2f0140`),
+  closing `#121` as `completed` with exactly one confirmed original-Issue
+  [result reply](https://github.com/g1331/phantom-circuit/issues/121#issuecomment-8021416685).
+- Repeat refresh, Store/Engine restart, and downgrading the rule from `auto` v1 to `observe` v2
+  (history `[2, 1]`) retained historical observation-to-Task/reply traceability with zero
+  duplicate Tasks or replies.
 
 #### Remaining automatic CI increment (Issue #109)
 
