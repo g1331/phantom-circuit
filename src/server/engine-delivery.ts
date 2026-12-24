@@ -35,7 +35,7 @@ export async function finalize(host: EngineHost, task: Task) {
   const preAuthority = evaluateWorkAuthority(host.store, task, 'external_write');
   if (!preAuthority.ok) {
     if (preAuthority.kind === 'user_pause' || preAuthority.kind === 'admission_pause') return;
-    throw new Fault(preAuthority.reason, 409, {
+    throw new Fault(preAuthority.reason, preAuthority.kind === 'repo_unauthorized' ? 403 : 409, {
       code: preAuthority.code,
       detail: preAuthority.reason,
     });
@@ -78,10 +78,14 @@ export async function finalize(host: EngineHost, task: Task) {
   const mergeAuthority = evaluateWorkAuthority(host.store, accepted, 'external_write');
   if (!mergeAuthority.ok) {
     if (mergeAuthority.kind === 'user_pause' || mergeAuthority.kind === 'admission_pause') return;
-    throw new Fault(mergeAuthority.reason, 409, {
-      code: mergeAuthority.code,
-      detail: mergeAuthority.reason,
-    });
+    throw new Fault(
+      mergeAuthority.reason,
+      mergeAuthority.kind === 'repo_unauthorized' ? 403 : 409,
+      {
+        code: mergeAuthority.code,
+        detail: mergeAuthority.reason,
+      },
+    );
   }
   task = host.store.updateTask(task.id, {
     mergeApproval: { head: task.head!, base: task.base! },

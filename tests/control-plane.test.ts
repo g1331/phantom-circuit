@@ -489,6 +489,34 @@ test('applyAuthorityHold protects user pauses, avoids stranding on admission pau
     });
     assert.equal(stopping.handled, true);
     if (stopping.handled) assert.equal(stopping.disposition, 'stopping');
+
+    // 7. Non-maintenance repo_unauthorized hold records repo_unauthorized audit reason (not maintenance_authority_invalid).
+    const webMsg = f.store.addMessage(f.project.id, 'user', 'Ship report', 'implement');
+    const webTask = f.store.createTask({
+      projectId: f.project.id,
+      repoId: f.repo.id,
+      sourceMessageId: webMsg.id,
+      title: 'Web Auth Audit Task',
+      spec: 'Ship report',
+      acceptance: ['Done'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    f.store.patchRepo(f.repo.id, { authorized: false });
+    const unauthVerdict = evaluateWorkAuthority(f.store, webTask, 'external_write');
+    assert.equal(unauthVerdict.ok, false);
+    if (!unauthVerdict.ok) {
+      const hold = applyAuthorityHold(f.store, { stopping: false }, webTask, {
+        verdict: unauthVerdict,
+        reason: 'maintenance_authority_invalid',
+      });
+      assert.equal(hold.handled, true);
+      if (hold.handled) assert.equal(hold.disposition, 'authority_held');
+      const lastControl = f.store.taskEvents(webTask.id).findLast((ev) => ev.control);
+      assert.equal(lastControl?.control?.reason, 'repo_unauthorized');
+    }
   } finally {
     await f.close();
   }
@@ -1272,6 +1300,123 @@ test('GET /api/projects/:id/control-plane aggregates M1/M2/M3/Web channels with 
     // Direct call check matches HTTP snapshot
     const direct = buildControlPlaneSnapshot(f.store, f.project.id, { limit: 30 });
     assert.deepEqual(direct.summary, snap.summary);
+
+    // External-completion receipt prUrl stays consistent with completion.primary.pr even when task.pr differs
+    const extMsg = f.store.addMessage(f.project.id, 'user', 'External PR task', 'implement');
+    const extTask = f.store.createTask({
+      projectId: f.project.id,
+      repoId: f.repo.id,
+      sourceMessageId: extMsg.id,
+      title: 'Externally Delivered Task',
+      spec: 'Ship externally',
+      acceptance: ['Merged'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    f.store.updateTask(extTask.id, {
+      stage: 'done',
+      pr: 12,
+      prUrl: `https://github.com/${f.repo.github}/pull/12`,
+      completion: {
+        source: 'external',
+        primary: {
+          repoId: f.repo.id,
+          repository: f.repo.github,
+          pr: 99,
+          head: '9999999999999999999999999999999999999999',
+          base: '0000000000000000000000000000000000000000',
+          baseRef: 'main',
+          mergeCommit: '8888888888888888888888888888888888888888',
+          mergedAt: '2026-02-01T10:30:00.000Z',
+          checkedAt: '2026-02-01T10:31:00.000Z',
+        },
+        closing: {
+          repoId: f.repo.id,
+          repository: f.repo.github,
+          pr: 99,
+          head: '9999999999999999999999999999999999999999',
+          base: '0000000000000000000000000000000000000000',
+          baseRef: 'main',
+          mergeCommit: '8888888888888888888888888888888888888888',
+          mergedAt: '2026-02-01T10:30:00.000Z',
+          checkedAt: '2026-02-01T10:31:00.000Z',
+        },
+        checkedAt: '2026-02-01T10:31:00.000Z',
+        localCheckpoint: { stage: 'developing', control: 'active' },
+      },
+    });
+    const extSnap = buildControlPlaneSnapshot(f.store, f.project.id);
+    const extReceipt = extSnap.receipts.find((r) => r.taskId === extTask.id)!;
+    assert.equal(extReceipt.completionSource, 'external');
+    assert.equal(extReceipt.pr, 99);
+    assert.equal(extReceipt.prUrl, `https://github.com/${f.repo.github}/pull/99`);
+
+    // Cross-project isolation: a second project's records never leak into the first project and vice versa!
+    const otherProject = f.store.createProject('Isolated Project B', '');
+    const otherRepo = f.store.createRepo({
+      projectId: otherProject.id,
+      name: 'other-repo',
+      path: '/other-isolated',
+      github: 'test/other-isolated',
+      defaultBranch: 'main',
+      authorized: true,
+    });
+    f.engine.maintenance.save(otherRepo.id, {
+      expectedVersion: 0,
+      name: 'Other Project Rule',
+      mode: 'observe',
+      kind: 'issue',
+      selector: 'other-label',
+      minimumAgeMinutes: 0,
+      scope: 'Other scope',
+    });
+    const otherMsg = f.store.addMessage(otherProject.id, 'user', 'Other project feature', 'implement');
+    const otherTask = f.store.createTask({
+      projectId: otherProject.id,
+      repoId: otherRepo.id,
+      sourceMessageId: otherMsg.id,
+      title: 'Other Project Task B',
+      spec: 'Isolated work',
+      acceptance: ['Done'],
+      dependencies: [],
+      kind: 'backend',
+      complexity: 'normal',
+      priority: 0,
+    });
+    f.store.control(otherTask.id, 'pause', { source: 'user', reason: 'task_pause' });
+
+    const snapA = (
+      await app.inject({ url: `/api/projects/${f.project.id}/control-plane`, headers })
+    ).json<ControlPlaneSnapshot>();
+    const snapB = (
+      await app.inject({ url: `/api/projects/${otherProject.id}/control-plane`, headers })
+    ).json<ControlPlaneSnapshot>();
+
+    assert.equal(snapA.summary.activeRuleCount, 2, 'Project B rules must not affect Project A summary');
+    assert.equal(
+      snapA.ingress.some((i) => i.linkedTaskId === otherTask.id || i.repoId === otherRepo.id),
+      false,
+      'Project B ingress must not leak into Project A',
+    );
+    assert.equal(
+      snapA.attention.some((a) => a.taskId === otherTask.id),
+      false,
+      'Project B attention must not leak into Project A',
+    );
+
+    assert.equal(snapB.projectId, otherProject.id);
+    assert.equal(snapB.summary.activeRuleCount, 1);
+    assert.equal(snapB.summary.activeWorkCount, 1);
+    assert.equal(snapB.summary.deliveredCount, 0);
+    assert.equal(snapB.summary.uncertainReplyCount, 0);
+    assert.equal(snapB.summary.attentionCount, 1);
+    assert.equal(snapB.ingress.length, 1);
+    assert.equal(snapB.ingress[0].linkedTaskId, otherTask.id);
+    assert.equal(snapB.replies.length, 0);
+    assert.equal(snapB.receipts.length, 0);
+    assert.equal(snapB.attention[0].taskId, otherTask.id);
   } finally {
     await app.close();
     await f.close();

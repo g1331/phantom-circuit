@@ -144,6 +144,7 @@ const AUTHORITY_EXACT_CODES = new Set([
   'admission_paused',
   'repo_unauthorized',
   'repo_missing',
+  'project_not_found',
 ]);
 
 export function isAuthorityCode(code: string | undefined): boolean {
@@ -463,9 +464,16 @@ export function applyAuthorityHold(
       (opts.replaceInterruptedHold === true &&
         current.blockedDescriptor?.code === 'run_interrupted');
     if (shouldReplaceHold) {
+      const auditReason =
+        authorityKind === 'repo_unauthorized' && !authorityCode.startsWith('maintenance_')
+          ? authorityCode
+          : (opts.reason ??
+            (authorityCode.startsWith('maintenance_')
+              ? 'maintenance_authority_invalid'
+              : authorityCode));
       const context: TaskControlContext = {
         source: 'host',
-        reason: opts.reason ?? 'maintenance_authority_invalid',
+        reason: auditReason,
         ...(opts.run ? { runId: opts.run.id } : {}),
       };
       if (hostOrOps.block) {
@@ -800,9 +808,13 @@ export function buildControlPlaneSnapshot(
     const channel: ControlPlaneChannel =
       followUp.source === 'github' ? 'github_follow_up' : 'web';
     const status = mapFollowUpReplyStatus(followUp.reply.status);
-    const targetNumber = followUp.replyIssue ?? task?.pr ?? task?.issue ?? 0;
+    const deliveryPr = task ? taskDeliveryPR(task) : undefined;
+    const targetNumber = followUp.replyIssue ?? deliveryPr ?? task?.issue ?? 0;
     const targetKind: 'issue' | 'pr' =
-      task?.pr !== undefined && followUp.replyIssue === task.pr ? 'pr' : 'issue';
+      (task?.pr !== undefined && followUp.replyIssue === task.pr) ||
+      (deliveryPr !== undefined && targetNumber === deliveryPr)
+        ? 'pr'
+        : 'issue';
     recordTaskReplyStatus(followUp.taskId, status);
     allReplies.push({
       id: followUp.id,
@@ -1180,8 +1192,14 @@ export function buildControlPlaneSnapshot(
     if (task.stage !== 'done') continue;
     const repo = repoById.get(task.repoId);
     const pr = taskDeliveryPR(task);
+    const deliveryRepo =
+      task.completion?.source === 'external' ? task.completion.primary.repository : repo?.github;
     const prUrl =
-      task.prUrl ?? (pr !== undefined && repo ? `https://github.com/${repo.github}/pull/${pr}` : undefined);
+      pr !== undefined && task.pr === pr && task.prUrl
+        ? task.prUrl
+        : pr !== undefined && deliveryRepo
+          ? `https://github.com/${deliveryRepo}/pull/${pr}`
+          : undefined;
     const head = taskDeliveryHead(task);
     const base =
       task.completion?.source === 'external' ? task.completion.primary.base : task.base;
