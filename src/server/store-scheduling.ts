@@ -1,3 +1,7 @@
+import {
+  capabilityForTask,
+  ownerCapabilitiesForTask,
+} from '../shared/execution-profiles.ts';
 import { comparePriority } from '../shared/priority.ts';
 import {
   externalDeliveryHoldReason,
@@ -263,6 +267,14 @@ export function schedulingSnapshot(ctx: StoreContext) {
           if (dependency?.stage !== 'done')
             reasons.push({ code: 'dependency', detail: dependency?.title ?? key });
         }
+        if (!task.ownerRunId && ['ready', 'developing'].includes(task.stage)) {
+          const selection = ctx.resolveExecutionProfile(project.id, {
+            responsibility: 'owner',
+            requestedCapability: capabilityForTask(task),
+            fallbackCapabilities: ownerCapabilitiesForTask(task),
+          });
+          if (!selection.ok) reasons.push({ code: 'missingProfile', detail: selection.reason });
+        }
         if (dev.length >= snapshot.settings.globalDevLimit) reasons.push({ code: 'globalCapacity' });
         if (dev.filter((r) => r.projectId === project.id).length >= project.devLimit)
           reasons.push({ code: 'projectCapacity' });
@@ -316,6 +328,9 @@ export function claimNext(ctx: StoreContext): Run | undefined {
           (item.role === 'dev' || ctx.get('run', item.oldRunId)?.role === 'dev'),
       );
     const run = ctx.run('dev', task.projectId, task.profile, task, {
+      responsibility: 'owner',
+      requestedCapability: capabilityForTask(task),
+      fallbackCapabilities: ownerCapabilitiesForTask(task),
       ...(recovery ? { recoveryItemId: recovery.id } : {}),
     });
     if (recovery && !recovery.successorRunId)

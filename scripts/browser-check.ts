@@ -1,4 +1,4 @@
-import { choosePreference } from './browser-preferences.ts';
+import { choosePreference, settingsPage } from './browser-preferences.ts';
 import { chromium, type Page } from 'playwright';
 import { checkComposer, checkComposerLayout, checkPMModels } from './composer-browser-check.ts';
 import { checkPriority } from './browser-priority.ts';
@@ -1316,6 +1316,7 @@ try {
   await choosePreference(page, 'theme', 'light');
   await page.screenshot({ path: resolve(artifacts, '04-workspace-light.png'), fullPage: true });
   await page.getByRole('button', { name: '运行设置' }).click();
+  await settingsPage(page.locator('.modal'), 'team');
   await page.getByLabel('全局并行执行上限').fill('3');
   await page.getByRole('button', { name: '保存设置' }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
@@ -1372,9 +1373,17 @@ try {
   assert.deepEqual(errors, []);
   await checkProviders(page, artifacts);
   await checkProfiles(page, store, artifacts);
-  const pmProfiles = structuredClone(store.project(project.id).profiles);
-  pmProfiles.pm = { providerId: 'codex', model: 'gpt-6-astra', effort: 'medium' };
-  store.saveProjectProfiles(project.id, pmProfiles);
+  store.saveProjectExecutionProfiles(project.id, 'override', [
+    {
+      id: 'browser-codex-shared',
+      name: 'Browser Codex',
+      agentKind: 'codex',
+      providerId: 'codex',
+      model: 'gpt-6-astra',
+      effort: 'medium',
+      capabilities: ['coordination', 'backend', 'frontend', 'fullstack', 'complex', 'research', 'review'],
+    },
+  ]);
   await openPage(page, 'conversation');
   await page.reload();
   await checkPMModels(page, store, project.id);

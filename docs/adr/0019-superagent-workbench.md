@@ -240,6 +240,58 @@ M2 delivery evidence:
   Focused regressions cover read-only OMP process permissions and retryable collaborator
   interruption. Browser filtering also verifies distinct input and judgment record identities.
 
+#### Manageable execution profiles and dynamic hiring completion (Issue #115)
+
+Global and per-project execution configuration now uses a manageable list of **Execution Profiles**
+instead of fixed PM / Dev / Review role slots:
+
+- **Canonical storage & CRUD**: `Settings.executionProfiles` holds the global list; each `Project`
+  sets `executionProfileMode: 'inherit' | 'override'` (default `'inherit'` for new projects) and
+  maintains `Project.executionProfiles` when overriding. Each profile specifies `id`, `name`,
+  `agentKind` (`omp` | `codex`), `providerId`, `model`, `effort`, optional `customModel`, and
+  applicable `capabilities` (`coordination`, `backend`, `frontend`, `fullstack`, `complex`,
+  `research`, `review`). Existing Codex Provider connections/secrets and OMP native authentication
+  remain untouched. Provider deletion checks canonical execution profiles and active Runs.
+- **Dynamic selection & recording**: Intake coordination, new work owners, temporary collaborators
+  (`delegate_work` accepting optional `capability`, `profileId`, or mode-derived defaults), and
+  independent primary/secondary reviews select dynamically from the effective profile list by
+  responsibility and capability. Each execution records an immutable `ExecutionSelection` snapshot
+  (`profileId`, `profileName`, `responsibility`, `requestedCapability`, `matchedCapability`,
+  `scope`, `rationale`) on `Run.executionProfile`, `Task.ownerProfile`, `Collaboration.executionProfile`,
+  and `ReviewResult.executionProfile`. New configuration and scheduling do not depend on fixed role
+  config keys.
+- **Existing-work binding continuity & reassignment fencing**: Editing or deleting execution profiles
+  applies only to future bindings (and invalidates cached coordination threads only when the
+  effective coordination profile changes). Existing work with an `ownerRunId` continues its pinned
+  native session, backend, Provider, model, effort, and historical profile snapshot. Explicit
+  `reassign` increments `Task.ownerEpoch`, clears owner binding, and cancels the outgoing owner's
+  in-flight/queued collaborations so superseded owners cannot bind threads, delegate, settle
+  feedback, or publish answers.
+- **Independent review & missing-profile handling**: Primary and secondary reviews preserve
+  independent context, fixed `head`/`base`, validation, pause, concurrency limits, and host merge
+  gates. Secondary review excludes actual models already used by same-revision Dev and Primary
+  review Runs (treating provider aliases, effort variations, and `config-required` placeholders as
+  ineligible for model diversity). When no eligible profile satisfies coordination, owner claim,
+  delegation, primary review, or secondary review model diversity, the host surfaces structured
+  `execution_profile_missing` or `secondary_review_model_diversity` blockers and `waiting_user`
+  Incidents without wasting PM turns or retry budget; fixing settings and resuming continues cleanly.
+- **Idempotent migration**: On startup, stores lacking `Settings.executionProfiles` or
+  `Project.executionProfileMode` (including pre-ADR-0008 legacy Codex projects) migrate once in a
+  transaction, deduplicating identical `(agentKind, providerId, model, effort)` entries while
+  preserving exact user backend, Provider, model, reasoning effort, secondary-review diversity, and
+  inherit/override semantics. Legacy role keys remain only for compatible migration and historical
+  reading; user edits, deletions (including empty `[]`), and repeated restarts never re-apply legacy
+  mappings. OMP `modelRoles` bootstrap runs once only while the untouched `omp-seed-default` seed is
+  still present.
+- **Usage**: Manage global profiles under **Runtime settings -> Execution profiles** (or
+  `/api/execution-profiles`), toggle project inheritance/override under **Settings -> Project
+  execution profiles** (or `/api/projects/:id/execution-profiles`), and switch the active project's
+  coordination model from the conversation composer control without modifying global profiles or
+  unrelated capabilities.
+- **Live isolated acceptance evidence (pending coordinator integration)**: Isolated real-platform
+  GitHub acceptance (Branch / Issue / PR / Run / Reply links and screenshots) for Issue #115 will
+  be recorded here by the coordinator upon branch integration.
+
 ### M3: Written-rule proactive maintenance
 
 #### Accepted observation increment

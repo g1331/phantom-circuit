@@ -157,6 +157,10 @@ export function Receipt({ task, state }: { task: Task; state: Snapshot }) {
           ) : (
             reviews.map((r) => {
               const model = reviewModel(r);
+              const selection =
+                r.executionProfile ??
+                state.runs.find((run) => run.id === r.runId)?.executionProfile;
+              const modelLabel = [selection?.profileName, model].filter(Boolean).join(' · ');
               return (
                 <div
                   className={`receipt-review ${
@@ -164,7 +168,7 @@ export function Receipt({ task, state }: { task: Task; state: Snapshot }) {
                   }`}
                   key={r.runId ?? r.axis}
                 >
-                  <p className="receipt-note">
+                  <p className="receipt-note" title={selection?.rationale}>
                     <strong>
                       {r.verdict === 'needs_user'
                         ? t('review.needsUser')
@@ -172,7 +176,7 @@ export function Receipt({ task, state }: { task: Task; state: Snapshot }) {
                           ? t('ui.approved')
                           : t('ui.changesRequested')}
                     </strong>
-                    {model && <> · {t('receipt.reviewBy', { model })}</>}
+                    {modelLabel && <> · {t('receipt.reviewBy', { model: modelLabel })}</>}
                     {r.head && <> · {t('receipt.validationAt', { head: short(r.head) })}</>}
                   </p>
                   <Clamp height={120}>

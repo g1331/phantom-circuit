@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import type { Collaboration } from '../shared/collaboration.ts';
+import {
+  effectiveExecutionProfiles,
+  inferDelegationCapabilities,
+  isUnconfiguredProfile,
+} from '../shared/execution-profiles.ts';
 import { externalDevelopmentHeld } from '../shared/task-history.ts';
 import type { Run, Task } from '../shared/types.ts';
 import { collaborationAction, Collaborations, delegationInput } from './collaboration.ts';
@@ -309,7 +314,7 @@ export async function editTask(
           {
             name: 'delegate_work',
             description:
-              'Delegate a bounded contribution in a private workspace. Choose a capability profile. Returns its result; you remain responsible for integration and delivery. Reuse requestKey after recovery.',
+              'Delegate a bounded temporary contribution in a private workspace. Specify capability (research, backend, frontend, fullstack, complex) or preferred profileId, or omit both so the host chooses by mode and work objective. Returns its result; you remain responsible for integration and delivery. Reuse requestKey after recovery.',
             inputSchema: jsonSchema(delegationInput),
           },
           {
@@ -353,9 +358,22 @@ export async function editTask(
       } as any);
       host.saveThread(run, thread);
       const conventions = !!host.store.runTeamInstructions(run).sections.repository.trim();
+      const availableProfiles = effectiveExecutionProfiles(
+        host.store.project(task.projectId),
+        host.store.settings(),
+      )
+        .profiles.filter((item) => !isUnconfiguredProfile(item))
+        .map((item) => ({
+          id: item.id,
+          name: item.name,
+          capabilities: item.capabilities,
+        }));
+      const profileHint = availableProfiles.length
+        ? `\nAvailable execution profiles for optional delegate_work: ${JSON.stringify(availableProfiles)}`
+        : '';
       const reply = await c.turn(
         thread,
-        `${taskPrompt(task)}\n${conflict ?? fix ?? ''}\nConfigured commands: ${JSON.stringify(repo.commands)}\n${await domainContext([task.worktree!, ...(await host.primaryPaths(task))])}\nFinish implementation, targeted checks and local self-review. Leave changes in this worktree. Do not stage, commit or push; the host owns finalization and formal validation.${conventions ? deliveryTextRequest : ''}`,
+        `${taskPrompt(task)}\n${conflict ?? fix ?? ''}\nConfigured commands: ${JSON.stringify(repo.commands)}${profileHint}\n${await domainContext([task.worktree!, ...(await host.primaryPaths(task))])}\nFinish implementation, targeted checks and local self-review. Leave changes in this worktree. Do not stage, commit or push; the host owns finalization and formal validation.${conventions ? deliveryTextRequest : ''}`,
         profile,
         signal,
         undefined,
@@ -390,8 +408,17 @@ export async function executeCollaboration(
     if (parent.aborted) throw new Fault('负责人已经暂停', 409);
     collaborations.get(owner, assignment.id);
     const task = host.store.task(assignment.taskId);
+    const { requestedCapability, fallbackCapabilities } = inferDelegationCapabilities(
+      assignment.mode,
+      task,
+      assignment.capability,
+    );
     const run = host.store.run('dev', task.projectId, assignment.profile, task, {
       purpose: 'collaboration',
+      responsibility: 'collaborator',
+      requestedCapability,
+      fallbackCapabilities,
+      ...(assignment.preferredProfileId ? { preferredProfileId: assignment.preferredProfileId } : {}),
       collaborationId: assignment.id,
       workspacePath: assignment.worktree,
     });
@@ -400,6 +427,7 @@ export async function executeCollaboration(
       Object.assign(run, {
         resumeThreadId: previous.threadId,
         profileConfig: previous.profileConfig,
+        executionProfile: previous.executionProfile ?? run.executionProfile,
         agentKind: previous.agentKind,
         provider: previous.provider,
         model: previous.model,
@@ -407,7 +435,12 @@ export async function executeCollaboration(
       });
       host.store.put('run', run.id, run);
     }
-    collaborations.update(assignment.id, { status: 'running', runId: run.id, error: undefined });
+    collaborations.update(assignment.id, {
+      status: 'running',
+      runId: run.id,
+      ...(run.executionProfile ? { executionProfile: structuredClone(run.executionProfile) } : {}),
+      error: undefined,
+    });
     const cancel = () => host.active.get(run.id)?.abort.abort();
     parent.addEventListener('abort', cancel, { once: true });
     try {

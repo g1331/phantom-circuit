@@ -20,6 +20,15 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
   );
   const entry = summaries.entries.find((item) => item.input.id === task.issueOrigin?.inputId);
   const owner = state.runs.find((run) => run.id === task.ownerRunId);
+  const ownerSelection = task.ownerProfile ?? owner?.executionProfile;
+  const ownerModel = owner?.modelIdentity?.model ?? owner?.model?.model ?? owner?.profileConfig?.model;
+  const ownerEffort = owner?.modelIdentity?.effort ?? owner?.profileConfig?.effort;
+  const ownerProfileLine = [
+    ownerSelection?.profileName,
+    [owner?.agentKind, ownerModel, ownerEffort].filter(Boolean).join(' · '),
+  ]
+    .filter(Boolean)
+    .join(' — ');
   const events = state.events
     .filter(
       (event) => event.taskId === task.id && !['command', 'activity', 'sync'].includes(event.type),
@@ -99,8 +108,19 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
             </div>
             {(owner || task.ownerRunId) && (
               <div>
-                <dt>{t('flow.owner')}</dt>
-                <dd>{t(`team.role.${owner?.role ?? 'dev'}`)}</dd>
+                <dt>{t('execProfiles.responsibility')}</dt>
+                <dd>{t('responsibility.owner')}</dd>
+              </div>
+            )}
+            {(ownerSelection || ownerModel) && (
+              <div>
+                <dt>{t('flow.executionProfile')}</dt>
+                <dd title={ownerSelection?.rationale}>
+                  <span>{ownerProfileLine}</span>
+                  {ownerSelection?.rationale && (
+                    <small className="fact-rationale">{ownerSelection.rationale}</small>
+                  )}
+                </dd>
               </div>
             )}
             {task.worktree && (

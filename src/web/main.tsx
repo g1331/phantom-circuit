@@ -2,6 +2,10 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createRoot } from 'react-dom/client';
 import { ChevronDown, Plus, X } from 'lucide-react';
 import type { Project, Repo, SchedulingExplanation, Snapshot } from '../shared/types.ts';
+import {
+  effectiveExecutionProfiles,
+  selectExecutionProfile,
+} from '../shared/execution-profiles.ts';
 import { teamView, workGroup } from '../shared/team.ts';
 import { api, session, LocalRequestError, LocalUiError, HostRequestError } from './api.ts';
 import { ErrorText } from './error-text.tsx';
@@ -334,18 +338,17 @@ function App() {
       element.scrollTop = element.scrollHeight;
     }
   }, [history.entries.at(-1)?.cursor, stream]);
-  const projectAgent =
-    project?.agentSelection?.mode === 'override'
-      ? project.agentSelection.agent
-      : (state?.settings.defaultAgent ?? 'omp');
-  const pmProfile =
-    project?.profileModes?.pm === 'inherit'
-      ? projectAgent === 'omp'
-        ? state?.settings.ompProfiles?.pm
-        : state?.settings.profiles.pm
-      : projectAgent === 'omp'
-        ? (project?.ompProfiles?.pm ?? state?.settings.ompProfiles?.pm)
-        : project?.profiles.pm;
+  const coordinationSelection = useMemo(() => {
+    if (!state) return undefined;
+    const effective = effectiveExecutionProfiles(project, state.settings);
+    const result = selectExecutionProfile(effective.profiles, effective.scope, {
+      responsibility: 'coordination',
+      requestedCapability: 'coordination',
+    });
+    return result.ok ? result : undefined;
+  }, [project, state?.settings]);
+  const projectAgent = coordinationSelection?.agentKind ?? state?.settings.defaultAgent ?? 'omp';
+  const pmProfile = coordinationSelection?.profile;
   const repos = state?.repos.filter((r) => r.projectId === project?.id) ?? [];
   const tasks = state?.tasks.filter((t) => t.projectId === project?.id) ?? [];
   const runs = history.runs;
@@ -880,41 +883,21 @@ function App() {
           <DeferredSettings
             showProviders={modal === 'settings'}
             key={`${modal}-${project?.id}`}
-            initial={
-              modal === 'project-settings' && project
-                ? {
-                    ...state.settings,
-                    profiles: project.profiles,
-                    ompProfiles: project.ompProfiles ?? state.settings.ompProfiles,
-                    secondaryReviewProfile: project.secondaryReviewProfile,
-                    secondaryReviewProfiles: project.secondaryReviewProfiles ?? {},
-                  }
-                : state.settings
-            }
+            initial={state.settings}
             providers={state.providers}
             project={modal === 'project-settings' ? project : undefined}
             globalSettings={state.settings}
             projectOnly={modal === 'project-settings'}
             busy={busy}
-            submit={async (settings, runtime) => {
+            reload={reload}
+            submit={async (limits, runtime) => {
               const result = await api<{ warnings?: string[] }>(
                 modal === 'project-settings' ? `/projects/${project!.id}/runtime` : '/settings',
                 modal === 'project-settings'
-                  ? {
-                      ...runtime,
-                      ...(JSON.stringify(settings.profiles) !== JSON.stringify(project!.profiles)
-                        ? { profiles: settings.profiles }
-                        : {}),
-                      ...(JSON.stringify(settings.ompProfiles) !==
-                      JSON.stringify(project!.ompProfiles)
-                        ? { ompProfiles: settings.ompProfiles }
-                        : {}),
-                      secondaryReviewProfile: settings.secondaryReviewProfile ?? null,
-                      secondaryReviewProfiles: settings.secondaryReviewProfiles ?? {},
-                    }
+                  ? { recoveryPolicy: runtime.recoveryPolicy }
                   : {
-                      ...settings,
-                      secondaryReviewProfile: settings.secondaryReviewProfile ?? null,
+                      globalDevLimit: limits.globalDevLimit,
+                      reviewLimit: limits.reviewLimit,
                     },
                 'PATCH',
               );

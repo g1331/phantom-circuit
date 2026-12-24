@@ -2,6 +2,12 @@ import { useEffect, useLayoutEffect, useId, useRef, useState, type KeyboardEvent
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, LoaderCircle } from 'lucide-react';
 import type { AgentKind, ModelDiscovery, Profile, Project, Settings } from '../shared/types.ts';
+import {
+  effectiveExecutionProfiles,
+  isOmpSeedExecutionProfiles,
+  selectExecutionProfile,
+  type ExecutionProfile,
+} from '../shared/execution-profiles.ts';
 import { api } from './api.ts';
 import { ErrorText } from './error-text.tsx';
 import { useLocale } from './locale/provider.tsx';
@@ -122,23 +128,72 @@ export function PMModelControl({
     setSaving(true);
     setError(undefined);
     try {
-      // Use the existing project settings boundary; each Run retains its pinned configuration.
-      const profiles =
-        agent === 'omp' ? (project.ompProfiles ?? settings.ompProfiles) : project.profiles;
-      if (!profiles) throw new Error(t('runtime.unavailable'));
+      // Update only this project's coordination execution profile; active Runs and other
+      // capabilities keep their existing configurations untouched.
+      const effective = effectiveExecutionProfiles(project, settings);
+      const currentList = isOmpSeedExecutionProfiles(effective.profiles)
+        ? []
+        : effective.profiles.map((item) => structuredClone(item));
+      const matched = selectExecutionProfile(currentList, effective.scope, {
+        responsibility: 'coordination',
+        requestedCapability: 'coordination',
+      });
+      const nextList: ExecutionProfile[] = [];
+      if (matched.ok) {
+        const target = matched.profileRecord;
+        const otherCapabilities = target.capabilities.filter((cap) => cap !== 'coordination');
+        if (otherCapabilities.length === 0) {
+          for (const item of currentList) {
+            nextList.push(
+              item.id === target.id
+                ? {
+                    ...item,
+                    agentKind: agent,
+                    providerId: next.providerId,
+                    model: next.model,
+                    effort: next.effort,
+                    customModel: next.customModel,
+                  }
+                : item,
+            );
+          }
+        } else {
+          nextList.push({
+            id: `coord-${project.id.slice(0, 8)}-${Date.now().toString(36)}`,
+            name: next.model,
+            agentKind: agent,
+            providerId: next.providerId,
+            model: next.model,
+            effort: next.effort,
+            ...(next.customModel ? { customModel: true } : {}),
+            capabilities: ['coordination'],
+          });
+          for (const item of currentList) {
+            nextList.push(
+              item.id === target.id ? { ...item, capabilities: otherCapabilities } : item,
+            );
+          }
+        }
+      } else {
+        nextList.push(
+          {
+            id: `coord-${project.id.slice(0, 8)}-${Date.now().toString(36)}`,
+            name: next.model,
+            agentKind: agent,
+            providerId: next.providerId,
+            model: next.model,
+            effort: next.effort,
+            ...(next.customModel ? { customModel: true } : {}),
+            capabilities: ['coordination'],
+          },
+          ...currentList,
+        );
+      }
       await api(
         `/projects/${project.id}/runtime`,
         {
-          [agent === 'omp' ? 'ompProfiles' : 'profiles']: { ...profiles, pm: next },
-          profileModes: {
-            ...Object.fromEntries(
-              Object.keys(project.profiles).map((role) => [
-                role,
-                project.profileModes?.[role as keyof typeof project.profiles] ?? 'pinned',
-              ]),
-            ),
-            pm: 'pinned',
-          },
+          executionProfileMode: 'override',
+          executionProfiles: nextList,
         },
         'PATCH',
       );

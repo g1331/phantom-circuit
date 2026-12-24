@@ -34,7 +34,16 @@ import type {
   TaskControlContext,
 } from '../shared/types.ts';
 import type { AgentBackend } from './agent-backend.ts';
-import { commandSchema, limit, profileSchema, profileSetSchema } from './schemas.ts';
+import {
+  effectiveExecutionProfiles,
+} from '../shared/execution-profiles.ts';
+import {
+  commandSchema,
+  executionProfileSchema,
+  limit,
+  profileSchema,
+  profileSetSchema,
+} from './schemas.ts';
 import { runtimePath } from './runtime-paths.ts';
 import { taskTiming } from '../shared/run-timing.ts';
 
@@ -79,6 +88,8 @@ const agentSelectionSchema = z.union([
 ]);
 const runtimeSchema = z
   .object({
+    executionProfileMode: z.enum(['inherit', 'override']).optional(),
+    executionProfiles: z.array(executionProfileSchema).max(64).optional(),
     agentSelection: agentSelectionSchema.optional(),
     profileModes: profileModesSchema.optional(),
     profiles: profileSetSchema.optional(),
@@ -582,6 +593,79 @@ export function createApp(
       .strict()
       .parse(req.body);
     return store.decideSuggestion(id, suggestionId, action);
+  });
+  app.get('/api/execution-profiles', async () => {
+    await agentSettingsReady;
+    return { executionProfiles: store.settings().executionProfiles ?? [] };
+  });
+  app.put('/api/execution-profiles', async (req) => {
+    await agentSettingsReady;
+    const body = z
+      .object({ executionProfiles: z.array(executionProfileSchema).max(64) })
+      .strict()
+      .parse(req.body);
+    return providers.saveExecutionProfiles(body.executionProfiles);
+  });
+  app.post('/api/execution-profiles', async (req) => {
+    await agentSettingsReady;
+    return providers.upsertExecutionProfile(req.body);
+  });
+  app.post('/api/execution-profiles/check', async (req) => {
+    await agentSettingsReady;
+    return providers.checkExecutionProfile(req.body, agents);
+  });
+  app.patch('/api/execution-profiles/:id', async (req) => {
+    await agentSettingsReady;
+    const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
+    return providers.upsertExecutionProfile(req.body, id);
+  });
+  app.delete('/api/execution-profiles/:id', async (req) => {
+    await agentSettingsReady;
+    const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
+    return providers.deleteExecutionProfile(id);
+  });
+  app.get('/api/projects/:id/execution-profiles', async (req) => {
+    await agentSettingsReady;
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const project = store.project(id);
+    const effective = effectiveExecutionProfiles(project, store.settings());
+    return {
+      mode: project.executionProfileMode ?? 'inherit',
+      executionProfiles: project.executionProfiles ?? [],
+      effective: effective.profiles,
+      scope: effective.scope,
+    };
+  });
+  app.put('/api/projects/:id/execution-profiles', async (req) => {
+    await agentSettingsReady;
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const body = z
+      .object({
+        mode: z.enum(['inherit', 'override']),
+        executionProfiles: z.array(executionProfileSchema).max(64).optional(),
+      })
+      .strict()
+      .parse(req.body);
+    return providers.saveProjectExecutionProfiles(id, body.mode, body.executionProfiles);
+  });
+  app.post('/api/projects/:id/execution-profiles', async (req) => {
+    await agentSettingsReady;
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    return providers.upsertProjectExecutionProfile(id, req.body);
+  });
+  app.patch('/api/projects/:id/execution-profiles/:profileId', async (req) => {
+    await agentSettingsReady;
+    const { id, profileId } = z
+      .object({ id: z.string(), profileId: z.string().min(1) })
+      .parse(req.params);
+    return providers.upsertProjectExecutionProfile(id, req.body, profileId);
+  });
+  app.delete('/api/projects/:id/execution-profiles/:profileId', async (req) => {
+    await agentSettingsReady;
+    const { id, profileId } = z
+      .object({ id: z.string(), profileId: z.string().min(1) })
+      .parse(req.params);
+    return providers.deleteProjectExecutionProfile(id, profileId);
   });
   app.patch('/api/projects/:id/profiles', async (req) => {
     const { id } = z.object({ id: z.string() }).parse(req.params);

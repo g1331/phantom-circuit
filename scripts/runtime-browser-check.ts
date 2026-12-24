@@ -211,6 +211,76 @@ export async function checkRuntimeUI(sharedBrowser?: Browser) {
     } else if (path === '/settings') {
       Object.assign(snapshot.settings, body);
       result = { warnings: [] };
+    } else if (path === '/execution-profiles') {
+      if (request.method() === 'GET') {
+        result = { executionProfiles: snapshot.settings.executionProfiles ?? [] };
+      } else if (request.method() === 'PUT') {
+        snapshot.settings.executionProfiles = body.executionProfiles ?? [];
+        result = { executionProfiles: snapshot.settings.executionProfiles, warnings: [] };
+      } else if (request.method() === 'POST') {
+        const next = { id: `fixture-prof-${Date.now()}`, ...body };
+        snapshot.settings.executionProfiles = [
+          ...(snapshot.settings.executionProfiles ?? []).filter(
+            (item) => item.id !== 'omp-seed-default',
+          ),
+          next,
+        ];
+        result = { profile: next, executionProfiles: snapshot.settings.executionProfiles, warnings: [] };
+      }
+    } else if (path.startsWith('/execution-profiles/')) {
+      const id = decodeURIComponent(path.slice('/execution-profiles/'.length));
+      if (id === 'check') {
+        result = { ok: true };
+      } else if (request.method() === 'PATCH') {
+        snapshot.settings.executionProfiles = (snapshot.settings.executionProfiles ?? []).map(
+          (item) => (item.id === id ? { ...item, ...body, id } : item),
+        );
+        result = { executionProfiles: snapshot.settings.executionProfiles, warnings: [] };
+      } else if (request.method() === 'DELETE') {
+        snapshot.settings.executionProfiles = (snapshot.settings.executionProfiles ?? []).filter(
+          (item) => item.id !== id,
+        );
+        result = { executionProfiles: snapshot.settings.executionProfiles };
+      }
+    } else if (path.endsWith('/execution-profiles')) {
+      if (request.method() === 'GET') {
+        result = {
+          mode: current.executionProfileMode ?? 'inherit',
+          executionProfiles: current.executionProfiles ?? [],
+          effective:
+            current.executionProfileMode === 'override'
+              ? (current.executionProfiles ?? [])
+              : (snapshot.settings.executionProfiles ?? []),
+        };
+      } else if (request.method() === 'PUT') {
+        current.executionProfileMode = body.mode;
+        current.executionProfiles =
+          body.mode === 'override' ? (body.executionProfiles ?? []) : undefined;
+        result = {
+          mode: current.executionProfileMode,
+          executionProfiles: current.executionProfiles ?? [],
+          warnings: [],
+        };
+      } else if (request.method() === 'POST') {
+        const next = { id: `fixture-proj-prof-${Date.now()}`, ...body };
+        current.executionProfileMode = 'override';
+        current.executionProfiles = [...(current.executionProfiles ?? []), next];
+        result = { profile: next, executionProfiles: current.executionProfiles, warnings: [] };
+      }
+    } else if (path.includes('/execution-profiles/')) {
+      const id = decodeURIComponent(path.split('/execution-profiles/')[1]);
+      if (request.method() === 'PATCH') {
+        current.executionProfileMode = 'override';
+        current.executionProfiles = (current.executionProfiles ?? []).map((item) =>
+          item.id === id ? { ...item, ...body, id } : item,
+        );
+        result = { executionProfiles: current.executionProfiles, warnings: [] };
+      } else if (request.method() === 'DELETE') {
+        current.executionProfiles = (current.executionProfiles ?? []).filter(
+          (item) => item.id !== id,
+        );
+        result = { executionProfiles: current.executionProfiles };
+      }
     } else if (path.endsWith('/runtime')) {
       Object.assign(current, body);
       result = { warnings: [] };
@@ -406,36 +476,39 @@ export async function checkRuntimeUI(sharedBrowser?: Browser) {
     allowanceFails = false;
     await page.getByRole('button', { name: 'Runtime settings', exact: true }).click();
     const dialog = page.getByRole('dialog');
-    await dialog.getByLabel('Software default agent').selectOption('codex');
-    await dialog.getByText('Effective agent: Codex', { exact: true }).waitFor();
-    await settingsPage(dialog, 'models', 'omp');
-    await dialog
-      .getByLabel('Intake coordination OMP model', { exact: true })
+    await settingsPage(dialog, 'models');
+    const profileForm = dialog.locator('.exec-profile-form');
+    await dialog.getByRole('button', { name: 'Add execution profile', exact: true }).click();
+    await profileForm.getByLabel('Profile name', { exact: true }).fill('OMP Primary');
+    await profileForm.getByLabel('Agent backend', { exact: true }).selectOption('omp');
+    await profileForm
+      .getByLabel('Model', { exact: true })
       .selectOption(JSON.stringify(['fixture', 'omp-fixture']));
-    await dialog
-      .getByLabel('Intake coordination OMP reasoning effort', { exact: true })
-      .selectOption('high');
-    await dialog.getByRole('button', { name: 'Save settings', exact: true }).click();
+    await profileForm.getByLabel('Reasoning effort', { exact: true }).selectOption('high');
+    await profileForm.getByRole('button', { name: 'Save execution profile', exact: true }).click();
+    await dialog.getByRole('status').filter({ hasText: 'Execution profile saved.' }).waitFor();
+    await page.keyboard.press('Escape');
     await dialog.waitFor({ state: 'hidden' });
-    assert.equal(snapshot.settings.defaultAgent, 'codex');
-    assert.equal(snapshot.settings.ompProfiles?.pm.model, 'omp-fixture');
+    assert.equal(snapshot.settings.executionProfiles?.[0].model, 'omp-fixture');
+    assert.equal(snapshot.settings.executionProfiles?.[0].effort, 'high');
     await page
       .locator('.project-page')
-      .getByRole('button', { name: 'Project model settings' })
+      .getByRole('button', { name: 'Project execution profiles' })
       .click();
-    await dialog.getByLabel('Project agent', { exact: true }).selectOption('omp');
+    await settingsPage(dialog, 'models');
+    await dialog.getByRole('button', { name: 'Override for this project', exact: true }).click();
+    await dialog.locator('[data-profile-scope="override"][aria-pressed="true"]').waitFor();
+    await settingsPage(dialog, 'team');
     await dialog.getByLabel('Interruption recovery policy').selectOption('manual');
-    await settingsPage(dialog, 'models', 'omp');
-    await dialog.getByLabel('Intake coordination assignment mode').selectOption('pinned');
-    await dialog.getByLabel('Set OMP secondary review model').check();
     await dialog.getByRole('button', { name: 'Save settings', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
-    assert.deepEqual(current.agentSelection, { mode: 'override', agent: 'omp' });
-    assert.equal(current.profileModes?.pm, 'pinned');
+    assert.equal(current.executionProfileMode, 'override');
     assert.equal(current.recoveryPolicy, 'manual');
     await openPage(page, 'conversation');
     const globalBeforePM = structuredClone(snapshot.settings);
-    const otherRoleBeforePM = structuredClone(current.ompProfiles?.review);
+    const reviewProfileBeforePM = structuredClone(
+      current.executionProfiles?.find((item) => item.capabilities.includes('review')),
+    );
     const pmTrigger = page.getByRole('button', {
       name: 'Switch Coordinator model and reasoning effort',
       exact: true,
@@ -448,17 +521,26 @@ export async function checkRuntimeUI(sharedBrowser?: Browser) {
     await pmMenu.getByRole('menuitem').filter({ hasText: 'Model' }).click();
     await pmMenu.getByRole('menuitemradio', { name: 'omp-alt', exact: true }).click();
     await pmMenu.waitFor({ state: 'hidden' });
-    assert.equal(current.ompProfiles?.pm.model, 'omp-alt');
-    assert.equal(current.ompProfiles?.pm.providerId, 'fixture');
+    const coordAfterModel = current.executionProfiles?.find((item) =>
+      item.capabilities.includes('coordination'),
+    );
+    assert.equal(coordAfterModel?.model, 'omp-alt');
+    assert.equal(coordAfterModel?.providerId, 'fixture');
     await pmTrigger.click();
     await pmMenu.getByRole('menuitem').filter({ hasText: 'Reasoning effort' }).click();
     await pmMenu.getByRole('menuitemradio', { name: 'low', exact: true }).click();
     await pmMenu.waitFor({ state: 'hidden' });
-    assert.equal(current.ompProfiles?.pm.effort, 'low');
-    assert.deepEqual(current.ompProfiles?.review, otherRoleBeforePM);
+    const coordAfterEffort = current.executionProfiles?.find((item) =>
+      item.capabilities.includes('coordination'),
+    );
+    assert.equal(coordAfterEffort?.effort, 'low');
+    const reviewProfileAfterPM = current.executionProfiles?.find((item) =>
+      item.capabilities.includes('review'),
+    );
+    assert.equal(reviewProfileAfterPM?.model, reviewProfileBeforePM?.model);
+    assert.equal(reviewProfileAfterPM?.effort, reviewProfileBeforePM?.effort);
     assert.deepEqual(snapshot.settings, globalBeforePM);
 
-    assert.ok(current.secondaryReviewProfiles?.omp);
     assert.equal(
       JSON.stringify(snapshot.runs[0]),
       originalRun,
@@ -610,7 +692,7 @@ export async function checkRuntimeUI(sharedBrowser?: Browser) {
           await page
             .locator('.project-page')
             .getByRole('button', {
-              name: locale === 'en' ? 'Project model settings' : '项目模型设置',
+              name: locale === 'en' ? 'Project execution profiles' : '项目执行配置',
               exact: true,
             })
             .click();

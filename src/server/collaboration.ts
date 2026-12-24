@@ -3,6 +3,11 @@ import { cp, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import type { Collaboration } from '../shared/collaboration.ts';
+import {
+  capabilityToDelegationLegacyProfile,
+  executionCapabilities,
+  inferDelegationCapabilities,
+} from '../shared/execution-profiles.ts';
 import type { Run, Task } from '../shared/types.ts';
 import { Store, Fault, now, redact } from './store.ts';
 import { command } from './process.ts';
@@ -11,7 +16,10 @@ export const delegationInput = z
   .object({
     requestKey: z.string().trim().min(1).max(100),
     objective: z.string().trim().min(1).max(12000),
-    profile: z.enum(['backend', 'frontend', 'fullstack', 'complex']),
+    capability: z.enum(executionCapabilities).optional(),
+    profileId: z.string().trim().min(1).max(100).optional(),
+    /** Legacy optional capability alias preserved for compatibility; prefer capability or profileId. */
+    profile: z.enum(['backend', 'frontend', 'fullstack', 'complex']).optional(),
     mode: z.enum(['read', 'write']),
   })
   .strict();
@@ -36,6 +44,7 @@ export class Collaborations {
       task.control !== 'active' ||
       ['done', 'cancelled'].includes(task.stage) ||
       task.ownerRunId !== run.id ||
+      (run.ownerEpoch ?? 0) !== (task.ownerEpoch ?? 0) ||
       run.purpose ||
       run.ownerMessageId
     )
@@ -47,23 +56,51 @@ export class Collaborations {
     const input = delegationInput.parse(raw);
     run = this.store.get('run', run.id)!;
     const task = this.owner(run);
+    const explicitCapability = input.capability ?? input.profile;
+    const { requestedCapability, fallbackCapabilities } = inferDelegationCapabilities(
+      input.mode,
+      task,
+      explicitCapability,
+    );
+    const legacyProfile = input.profile ?? capabilityToDelegationLegacyProfile(requestedCapability);
     // The native owner session keeps its request keys across follow-up turns and restarts.
     const key = createHash('sha256')
       .update(`${task.id}:${run.threadId}:${input.requestKey}`)
       .digest('hex');
     const previous = this.store.get('collaboration', key);
     if (previous) {
+      const previousCapability = previous.capability ?? previous.profile;
       if (
         previous.objective !== input.objective ||
         previous.mode !== input.mode ||
-        previous.profile !== input.profile
+        previousCapability !== requestedCapability ||
+        previous.preferredProfileId !== input.profileId
       )
         throw new Fault('委托编号已经用于另一项协作，请使用新的编号', 409);
       return previous;
     }
     this.assertCapacity(task);
+    const selection = this.store.resolveExecutionProfile(task.projectId, {
+      responsibility: 'collaborator',
+      requestedCapability,
+      fallbackCapabilities,
+      preferredProfileId: input.profileId,
+    });
+    if (!selection.ok) {
+      throw new Fault(selection.reason, 409, {
+        code: selection.code,
+        params: selection.params,
+        detail: selection.reason,
+      });
+    }
     const record: Collaboration = {
-      ...input,
+      requestKey: input.requestKey,
+      objective: input.objective,
+      mode: input.mode,
+      profile: legacyProfile,
+      capability: requestedCapability,
+      ...(input.profileId ? { preferredProfileId: input.profileId } : {}),
+      executionProfile: structuredClone(selection.selection),
       id: key,
       taskId: task.id,
       projectId: task.projectId,

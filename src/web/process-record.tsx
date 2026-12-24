@@ -114,10 +114,35 @@ function RunFacts({ run, cost }: { run: Run; cost?: CostEstimate }) {
   const price = run.priceSnapshot ?? run.price;
   const timing = runTiming(run, Date.now());
   const count = (value?: number) => (value === undefined ? t('usage.unknown') : number(value));
+  const selection = run.executionProfile;
+  const responsibilityKey = selection
+    ? (`responsibility.${selection.responsibility}` as const)
+    : run.purpose === 'collaboration'
+      ? ('responsibility.collaborator' as const)
+      : run.role === 'pm'
+        ? ('responsibility.coordination' as const)
+        : run.role === 'review'
+          ? ('responsibility.review' as const)
+          : ('responsibility.owner' as const);
   return (
     <>
       <Facts
         items={[
+          [t('execProfiles.responsibility'), t(responsibilityKey)],
+          ...(selection
+            ? [
+                [t('execProfiles.profile'), selection.profileName] as [string, string],
+                ...(selection.matchedCapability
+                  ? [
+                      [
+                        t('execProfiles.matchedCapability'),
+                        t(`capability.${selection.matchedCapability}`),
+                      ] as [string, string],
+                    ]
+                  : []),
+                [t('execProfiles.rationale'), selection.rationale] as [string, string],
+              ]
+            : []),
           [t('runtime.agent'), run.agentKind ?? identity?.agentKind ?? t('usage.unknown')],
           [t('ui.model'), shown(identity?.model ?? run.profileConfig?.model)],
           [t('runtime.provider'), shown(identity?.providerId ?? run.provider?.id)],
@@ -198,12 +223,29 @@ export function RunRow({ state, run, cost }: { state: Snapshot; run: Run; cost?:
               {Number.isFinite(timing.started) ? when(run.startedAt) : t('usage.noTiming')}
             </time>
             <strong>
-              {t(run.purpose === 'collaboration' ? 'flow.contributor' : `team.role.${run.role}`)}
+              {t(
+                run.executionProfile
+                  ? `responsibility.${run.executionProfile.responsibility}`
+                  : run.purpose === 'collaboration'
+                    ? 'responsibility.collaborator'
+                    : run.role === 'pm'
+                      ? 'responsibility.coordination'
+                      : run.role === 'review'
+                        ? 'responsibility.review'
+                        : `team.role.${run.role}`,
+              )}
             </strong>
             <span className="run-model">
               {model && unset(model)
                 ? t('runtime.unconfigured')
-                : [provider, model ?? t('ui.modelNotRecorded'), effort].filter(Boolean).join(' · ')}
+                : [
+                    run.executionProfile?.profileName,
+                    provider,
+                    model ?? t('ui.modelNotRecorded'),
+                    effort,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
             </span>
             {/* A finished run is the normal case; only the others carry a mark. */}
             <span className={`run-outcome ${run.status}`}>

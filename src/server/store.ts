@@ -1,5 +1,16 @@
 import type { SourceInput, SourceReply } from '../shared/intake.ts';
 import {
+  capabilityForTask,
+  executionCapabilityLabelsZh,
+  legacyProfileToCapability,
+  migrateLegacyProjectExecutionProfiles,
+  ownerCapabilitiesForTask,
+  type ExecutionProfile,
+  type ExecutionProfileInput,
+  type ExecutionSelectionRequest,
+  type ProjectExecutionProfileMode,
+} from '../shared/execution-profiles.ts';
+import {
   priorityValues,
   type PriorityLevel,
   type PriorityChange,
@@ -99,6 +110,8 @@ export class Store {
       repo: (key) => this.repo(key),
       task: (key) => this.task(key),
       settings: () => this.settings(),
+      resolveExecutionProfile: (projectId, request) =>
+        this.resolveExecutionProfile(projectId, request),
       event: (type, message, refs, descriptor) => this.event(type, message, refs, descriptor),
       activeRuns: () => this.activeRuns(),
       assertTaskExecutable: (key) => this.assertTaskExecutable(key),
@@ -175,8 +188,21 @@ export class Store {
           project.recoveryPolicy = 'automatic';
           changed = true;
         }
+        if (!hadProfiles || !project.executionProfileMode) {
+          const migrated = migrateLegacyProjectExecutionProfiles(project, settings);
+          project.executionProfileMode = migrated.executionProfileMode;
+          if (migrated.executionProfileMode === 'override') {
+            project.executionProfiles = migrated.executionProfiles;
+          } else {
+            delete project.executionProfiles;
+          }
+          changed = true;
+        }
         project.profileVersion ??= 0;
         if (changed) this.put('project', project.id, project);
+      }
+      if (!this.db.prepare("SELECT value FROM meta WHERE key='execution-profiles-v1'").get()) {
+        this.db.prepare("INSERT INTO meta VALUES ('execution-profiles-v1','1')").run();
       }
       for (const task of this.list('task')) {
         if (task.reviewPolicyVersion === undefined && task.stage !== 'done') {
@@ -322,6 +348,35 @@ export class Store {
   saveSettings(settings: Settings) {
     return storeProfiles.saveSettings(this.ctx, settings);
   }
+  saveExecutionProfiles(profiles: readonly ExecutionProfile[]) {
+    return storeProfiles.saveExecutionProfiles(this.ctx, profiles);
+  }
+  upsertExecutionProfile(input: ExecutionProfileInput, targetId?: string) {
+    return storeProfiles.upsertExecutionProfile(this.ctx, input, targetId);
+  }
+  deleteExecutionProfile(profileId: string) {
+    return storeProfiles.deleteExecutionProfile(this.ctx, profileId);
+  }
+  saveProjectExecutionProfiles(
+    projectId: string,
+    mode: ProjectExecutionProfileMode,
+    profiles?: readonly ExecutionProfile[],
+  ) {
+    return storeProfiles.saveProjectExecutionProfiles(this.ctx, projectId, mode, profiles);
+  }
+  upsertProjectExecutionProfile(
+    projectId: string,
+    input: ExecutionProfileInput,
+    targetId?: string,
+  ) {
+    return storeProfiles.upsertProjectExecutionProfile(this.ctx, projectId, input, targetId);
+  }
+  deleteProjectExecutionProfile(projectId: string, profileId: string) {
+    return storeProfiles.deleteProjectExecutionProfile(this.ctx, projectId, profileId);
+  }
+  resolveExecutionProfile(projectId: string, request: ExecutionSelectionRequest) {
+    return storeProfiles.resolveExecutionProfile(this.ctx, projectId, request);
+  }
   assertProviderUnused(providerId: string) {
     return storeProfiles.assertProviderUnused(this.ctx, providerId);
   }
@@ -356,13 +411,29 @@ export class Store {
     const bound = { ...this.get('run', run.id)!, threadId };
     this.put('run', run.id, bound);
     if (run.ownerMessageId || run.purpose) return;
-    if (
-      run.role === 'dev' &&
-      run.taskId &&
-      bound.status === 'running' &&
-      hasOwner(this.task(run.taskId))
-    )
-      this.updateTask(run.taskId, { ownerRunId: run.id });
+    if (run.role === 'dev' && run.taskId) {
+      const task = this.task(run.taskId);
+      // Old-owner fencing: a superseded owner epoch can never re-bind or overwrite the Task owner.
+      if ((run.ownerEpoch ?? 0) !== (task.ownerEpoch ?? 0)) return;
+      if (bound.status === 'running' && hasOwner(task))
+        this.updateTask(run.taskId, {
+          ownerRunId: run.id,
+          ...(bound.executionProfile
+            ? { ownerProfile: structuredClone(bound.executionProfile) }
+            : {}),
+        });
+      const project = this.project(run.projectId);
+      // A late reply must not restore a binding invalidated while this Run was in flight.
+      if ((project.profileVersion ?? 0) !== (run.profileVersion ?? 0)) return;
+      this.updateTask(run.taskId, {
+        devThreadId: threadId,
+        devThreadProviderId: run.profileConfig?.providerId ?? run.model?.providerId ?? 'codex',
+        devThreadAgentKind: run.agentKind,
+        devThreadProfileVersion: run.profileVersion ?? project.profileVersion ?? 0,
+        devThreadProfile: run.profileConfig ? structuredClone(run.profileConfig) : undefined,
+      });
+      return;
+    }
     const project = this.project(run.projectId);
     // A late reply must not restore a binding invalidated while this Run was in flight.
     if ((project.profileVersion ?? 0) !== (run.profileVersion ?? 0)) return;
@@ -374,14 +445,6 @@ export class Store {
         pmThreadAgentKind: run.agentKind,
         pmThreadProfileVersion: run.profileVersion ?? project.profileVersion ?? 0,
         pmThreadProfile: run.profileConfig ? structuredClone(run.profileConfig) : undefined,
-      });
-    if (run.role === 'dev' && run.taskId)
-      this.updateTask(run.taskId, {
-        devThreadId: threadId,
-        devThreadProviderId: run.profileConfig?.providerId ?? run.model?.providerId ?? 'codex',
-        devThreadAgentKind: run.agentKind,
-        devThreadProfileVersion: run.profileVersion ?? project.profileVersion ?? 0,
-        devThreadProfile: run.profileConfig ? structuredClone(run.profileConfig) : undefined,
       });
   }
   event(
@@ -707,6 +770,7 @@ export class Store {
         description,
         devLimit: 4,
         createdAt: now(),
+        executionProfileMode: 'inherit',
         profiles: structuredClone(this.settings().profiles),
         ompProfiles: structuredClone(this.settings().ompProfiles),
         agentSelection: { mode: 'inherit' },
@@ -1275,8 +1339,8 @@ export class Store {
       profile,
       routingReason:
         input.complexity === 'complex'
-          ? '复杂任务使用项目 complex 档位'
-          : `${input.kind} 类型项目档位`,
+          ? '复杂工作，按「复杂架构」能力动态选择执行配置'
+          : `按「${executionCapabilityLabelsZh[input.kind]}」能力动态选择执行配置`,
       stage: 'ready',
       control: 'active',
       reviews: [],
@@ -1482,6 +1546,7 @@ export class Store {
   private ownerRun(task: Task, ownerMessageId?: string, options: RunOptions = {}): Run {
     const source = this.ownerSource(task.id);
     const fixed = source.run;
+    const inheritedExecutionProfile = fixed.executionProfile ?? task.ownerProfile;
     const run: Run = {
       teamInstructionsVersion: this.currentTeamInstructions(task.projectId).version,
       id: id(),
@@ -1491,6 +1556,10 @@ export class Store {
       role: 'dev',
       profile: fixed.profile,
       profileConfig: structuredClone(source.profileConfig),
+      ...(inheritedExecutionProfile
+        ? { executionProfile: structuredClone(inheritedExecutionProfile) }
+        : {}),
+      ownerEpoch: task.ownerEpoch ?? 0,
       agentKind: source.agentKind,
       agentVersion: fixed.agentVersion,
       provider: structuredClone(fixed.provider),
@@ -1542,7 +1611,41 @@ export class Store {
     if (role === 'dev' && taskRecord?.ownerRunId && options.purpose !== 'collaboration')
       return this.ownerRun(taskRecord, undefined, options);
     const project = this.project(projectId);
-    const selected = this.resolveEffectiveProfile(projectId, options.profile ?? profile, options);
+    const effectiveLegacyProfile = options.profile ?? profile;
+    const inferredResponsibility =
+      options.responsibility ??
+      (role === 'pm'
+        ? 'coordination'
+        : role === 'review'
+          ? 'review'
+          : options.purpose === 'collaboration'
+            ? 'collaborator'
+            : 'owner');
+    const inferredCapability =
+      options.requestedCapability ??
+      (role === 'pm'
+        ? 'coordination'
+        : role === 'review'
+          ? 'review'
+          : legacyProfileToCapability(effectiveLegacyProfile));
+    const inferredFallbacks =
+      options.fallbackCapabilities ??
+      (inferredResponsibility === 'owner' &&
+      taskRecord &&
+      inferredCapability === capabilityForTask(taskRecord)
+        ? ownerCapabilitiesForTask(taskRecord)
+        : undefined);
+    const selected = storeProfiles.resolveRunProfile(
+      this.ctx,
+      projectId,
+      effectiveLegacyProfile,
+      {
+        ...options,
+        responsibility: inferredResponsibility,
+        requestedCapability: inferredCapability,
+        ...(inferredFallbacks ? { fallbackCapabilities: inferredFallbacks } : {}),
+      },
+    );
     const profileConfig = selected.profile;
     const provider =
       selected.agentKind === 'codex'
@@ -1609,6 +1712,10 @@ export class Store {
       workspacePath: options.workspacePath,
       profile: options.profile ?? profile,
       profileConfig: structuredClone(profileConfig),
+      executionProfile: structuredClone(selected.executionProfile),
+      ...(role === 'dev' && taskRecord && options.purpose !== 'collaboration'
+        ? { ownerEpoch: taskRecord.ownerEpoch ?? 0 }
+        : {}),
       agentKind: selected.agentKind,
       ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
       ...(provider

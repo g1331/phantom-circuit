@@ -97,7 +97,7 @@ test('profile saves are atomic, protect Provider references and invalidate futur
     profiles.pm = { providerId: 'upstream', model: 'custom-model', effort: 'low' };
     store.saveProjectProfiles(p.id, profiles);
     assert.equal(store.project(p.id).pmThreadId, undefined);
-    assert.throws(() => store.deleteProvider('upstream'), /Independent.*pm/);
+    assert.throws(() => store.deleteProvider('upstream'), /Independent.*custom-model/);
     store.bindRunThread(active, 'late-old-thread');
     assert.equal(store.project(p.id).pmThreadId, undefined);
     assert.equal(store.get('run', active.id)?.threadId, 'late-old-thread');
@@ -109,10 +109,11 @@ test('profile saves are atomic, protect Provider references and invalidate futur
     assert.throws(() => store.saveProjectProfiles(p.id, invalid), /Provider/);
     assert.deepEqual(store.project(p.id).profiles, profiles);
     const defaults = store.settings();
+    defaults.defaultAgent = 'codex';
     defaults.profiles.review.providerId = 'upstream';
     store.saveSettings(defaults);
     store.saveProjectProfiles(p.id, p.profiles);
-    assert.throws(() => store.deleteProvider('upstream'), /全局.*review/);
+    assert.throws(() => store.deleteProvider('upstream'), /全局执行配置/);
     defaults.profiles.review.providerId = 'codex';
     store.saveSettings(defaults);
     assert.throws(() => store.deleteProvider('upstream'), /Run/);

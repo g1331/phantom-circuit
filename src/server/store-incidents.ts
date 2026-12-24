@@ -1,3 +1,4 @@
+import { revisionExcludedModels } from '../shared/execution-profiles.ts';
 import type { Clarification, ClarificationAnswer, ClarificationQuestion, Incident, ReviewResult, Run } from '../shared/types.ts';
 import { clarificationInput, incidentInput, reviewSchema } from './schemas.ts';
 import { Fault, id, now, redact, type StoreContext } from './store-core.ts';
@@ -286,6 +287,7 @@ export function recordReviewClarification(
       modelIdentity: run.modelIdentity,
       agentKind: run.agentKind,
       agentVersion: run.agentVersion,
+      ...(run.executionProfile ? { executionProfile: structuredClone(run.executionProfile) } : {}),
     };
     ctx.updateTask(task.id, {
       reviews: [
@@ -337,9 +339,16 @@ export function claimClarificationReview(
       (r) => r.runId === c.review!.runId && r.verdict === 'needs_user' && !r.supersededByRunId,
     );
     if (!asking) throw new Fault('Review Clarification 原判定丢失', 409);
+    const excludeModels =
+      c.review.axis === 'secondary'
+        ? revisionExcludedModels(ctx.list('run'), task, c.review.head, c.review.base)
+        : undefined;
     const run = ctx.run('review', task.projectId, 'review', task, {
+      responsibility: 'review',
+      requestedCapability: 'review',
       reviewAxis: c.review.axis,
       secondaryReview: c.review.axis === 'secondary',
+      ...(excludeModels?.length ? { excludeModels } : {}),
       revision: { head: c.review.head, base: c.review.base },
     });
     ctx.put('clarification', c.id, { ...c, successorRunId: run.id, updatedAt: now() });

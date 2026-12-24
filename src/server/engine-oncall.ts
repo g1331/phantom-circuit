@@ -56,6 +56,7 @@ export async function evaluateFeedback(host: EngineHost, task: Task) {
       ]
     : [...(task.pendingFeedback ?? [])];
   const ownerId = task.ownerRunId;
+  const ownerEpoch = task.ownerEpoch ?? 0;
   const evaluate = async () => {
     const source = host.store.get('message', task.sourceMessageId);
     const run = host.store.run(
@@ -112,7 +113,8 @@ export async function evaluateFeedback(host: EngineHost, task: Task) {
   if (
     current.control !== 'active' ||
     ['done', 'cancelled'].includes(current.stage) ||
-    current.ownerRunId !== ownerId
+    current.ownerRunId !== ownerId ||
+    (current.ownerEpoch ?? 0) !== ownerEpoch
   ) {
     inbox.release(feedbackRunId);
     return;
@@ -499,6 +501,7 @@ export async function ownerAnswer(host: EngineHost, question: OwnerMessage) {
     .slice(-12)
     .map((m) => `${m.role === 'user' ? '用户' : '你'}：${m.content}`)
     .join('\n');
+  const ownerEpoch = task.ownerEpoch ?? 0;
   let failureReason: OwnerMessage['failureReason'] = 'history_unavailable';
   const requireCurrentOwner = () => {
     let current: OwnerSource;
@@ -508,8 +511,10 @@ export async function ownerAnswer(host: EngineHost, question: OwnerMessage) {
       failureReason = 'owner_changed';
       throw new Fault('负责人已更换，请重新提问', 409);
     }
+    const latestTask = host.store.task(task.id);
     if (
-      !hasOwner(host.store.task(task.id)) ||
+      !hasOwner(latestTask) ||
+      (latestTask.ownerEpoch ?? 0) !== ownerEpoch ||
       current.threadId !== source.threadId ||
       current.agentKind !== source.agentKind ||
       current.profileConfig.providerId !== source.profileConfig.providerId ||

@@ -5,6 +5,13 @@ import { z } from 'zod';
 import { Store, Fault, now, redact } from './store.ts';
 import { command, systemTool } from './process.ts';
 import {
+  executionProfileToRuntimeProfile,
+  isOmpSeedExecutionProfiles,
+  type ExecutionProfile,
+  type ExecutionProfileInput,
+  type ProjectExecutionProfileMode,
+} from '../shared/execution-profiles.ts';
+import {
   officialProvider,
   type AccountAllowance,
   type AgentKind,
@@ -14,7 +21,13 @@ import {
   type Profile,
 } from '../shared/types.ts';
 import { Codex } from './codex.ts';
-import { settingsSchema, profileSchema } from './schemas.ts';
+import {
+  executionProfileInputSchema,
+  executionProfileSchema,
+  profileSchema,
+  profileSetSchema,
+  settingsSchema,
+} from './schemas.ts';
 import type { Settings } from '../shared/types.ts';
 import type {
   AgentAllowance,
@@ -213,30 +226,208 @@ export class Providers {
   }
   saveAssignments(input: unknown, projectId?: string) {
     return this.serial(async () => {
-      const settings = projectId === undefined ? settingsSchema.parse(input) : undefined;
-      const profiles: Settings['profiles'] =
-        settings?.profiles ?? settingsSchema.shape.profiles.parse(input);
-      if (projectId !== undefined) this.store.project(projectId);
-      const previous =
-        projectId === undefined
-          ? this.store.settings().profiles
-          : this.store.project(projectId).profiles;
+      if (projectId === undefined) {
+        const settings = settingsSchema.parse(input);
+        const previousSettings = this.store.settings();
+        const executionProfilesChanged =
+          settings.executionProfiles !== undefined &&
+          JSON.stringify(settings.executionProfiles) !==
+            JSON.stringify(previousSettings.executionProfiles);
+        const legacyChanged =
+          settings.profiles !== undefined &&
+          JSON.stringify(settings.profiles) !== JSON.stringify(previousSettings.profiles);
+        const warnings: string[] = [];
+        if (!legacyChanged && (executionProfilesChanged || settings.executionProfiles !== undefined)) {
+          warnings.push(
+            ...this.validateExecutionProfileList(
+              settings.executionProfiles ?? [],
+              previousSettings.executionProfiles ?? [],
+            ),
+          );
+        } else if (settings.profiles) {
+          warnings.push(
+            ...this.validateAssignments(settings.profiles, previousSettings.profiles),
+          );
+        }
+        const saved = this.store.saveSettings(settings as Settings);
+        return { ...saved, warnings };
+      }
+      const profiles: Settings['profiles'] = profileSetSchema.parse(input);
+      this.store.project(projectId);
+      const previous = this.store.project(projectId).profiles;
       const warnings = this.validateAssignments(profiles, previous);
-      const saved = settings
-        ? this.store.saveSettings(settings)
-        : this.store.saveProjectProfiles(projectId!, profiles);
+      const saved = this.store.saveProjectProfiles(projectId, profiles);
       return { ...saved, warnings };
     });
   }
   saveProjectRuntime(projectId: string, patch: Parameters<Store['saveProjectRuntimeConfig']>[1]) {
     return this.serial(async () => {
       const project = this.store.project(projectId);
-      const warnings = patch.profiles
-        ? this.validateAssignments(patch.profiles, project.profiles)
-        : [];
+      const warnings: string[] = [];
+      if (patch.executionProfiles !== undefined) {
+        const previousList =
+          project.executionProfileMode === 'override'
+            ? (project.executionProfiles ?? [])
+            : (this.store.settings().executionProfiles ?? []);
+        warnings.push(...this.validateExecutionProfileList(patch.executionProfiles, previousList));
+      } else if (patch.profiles) {
+        warnings.push(...this.validateAssignments(patch.profiles, project.profiles));
+      }
       const saved = this.store.saveProjectRuntimeConfig(projectId, patch);
       return warnings.length ? { ...saved, warnings } : saved;
     });
+  }
+  saveExecutionProfiles(input: unknown) {
+    return this.serial(async () => {
+      const profiles = z.array(executionProfileSchema).max(64).parse(input) as ExecutionProfile[];
+      const previous = this.store.settings().executionProfiles ?? [];
+      const warnings = this.validateExecutionProfileList(profiles, previous);
+      const saved = this.store.saveExecutionProfiles(profiles);
+      return { executionProfiles: saved.executionProfiles ?? [], warnings };
+    });
+  }
+  upsertExecutionProfile(input: unknown, targetId?: string) {
+    return this.serial(async () => {
+      const parsed = executionProfileInputSchema.parse(input) as ExecutionProfileInput;
+      const previous = this.store.settings().executionProfiles ?? [];
+      const candidate: ExecutionProfile = {
+        ...parsed,
+        id: targetId ?? parsed.id ?? 'pending',
+      };
+      const warnings = this.validateExecutionProfileList([candidate], previous);
+      const profile = this.store.upsertExecutionProfile(parsed, targetId);
+      return {
+        profile,
+        executionProfiles: this.store.settings().executionProfiles ?? [],
+        warnings,
+      };
+    });
+  }
+  deleteExecutionProfile(profileId: string) {
+    return this.serial(async () => this.store.deleteExecutionProfile(profileId));
+  }
+  saveProjectExecutionProfiles(
+    projectId: string,
+    mode: ProjectExecutionProfileMode,
+    profiles?: unknown,
+  ) {
+    return this.serial(async () => {
+      const project = this.store.project(projectId);
+      const parsedProfiles =
+        profiles !== undefined
+          ? (z.array(executionProfileSchema).max(64).parse(profiles) as ExecutionProfile[])
+          : undefined;
+      const previous =
+        project.executionProfileMode === 'override'
+          ? (project.executionProfiles ?? [])
+          : (this.store.settings().executionProfiles ?? []);
+      const warnings =
+        mode === 'override' && parsedProfiles
+          ? this.validateExecutionProfileList(parsedProfiles, previous)
+          : [];
+      const saved = this.store.saveProjectExecutionProfiles(projectId, mode, parsedProfiles);
+      return {
+        project: saved,
+        mode: saved.executionProfileMode ?? 'inherit',
+        executionProfiles: saved.executionProfiles ?? [],
+        warnings,
+      };
+    });
+  }
+  upsertProjectExecutionProfile(projectId: string, input: unknown, targetId?: string) {
+    return this.serial(async () => {
+      const project = this.store.project(projectId);
+      const parsed = executionProfileInputSchema.parse(input) as ExecutionProfileInput;
+      const previous =
+        project.executionProfileMode === 'override'
+          ? (project.executionProfiles ?? [])
+          : (this.store.settings().executionProfiles ?? []);
+      const candidate: ExecutionProfile = {
+        ...parsed,
+        id: targetId ?? parsed.id ?? 'pending',
+      };
+      const warnings = this.validateExecutionProfileList([candidate], previous);
+      const profile = this.store.upsertProjectExecutionProfile(projectId, parsed, targetId);
+      const updated = this.store.project(projectId);
+      return {
+        profile,
+        mode: updated.executionProfileMode ?? 'override',
+        executionProfiles: updated.executionProfiles ?? [],
+        warnings,
+      };
+    });
+  }
+  deleteProjectExecutionProfile(projectId: string, profileId: string) {
+    return this.serial(async () => this.store.deleteProjectExecutionProfile(projectId, profileId));
+  }
+  private validateExecutionProfileList(
+    profiles: readonly ExecutionProfile[],
+    previous: readonly ExecutionProfile[],
+  ) {
+    if (isOmpSeedExecutionProfiles(profiles)) return [];
+    const warnings: string[] = [];
+    const prevById = new Map(previous.map((item) => [item.id, item]));
+    for (const item of profiles) {
+      if (item.agentKind !== 'codex') continue;
+      const runtime = executionProfileToRuntimeProfile(item);
+      const provider = this.get(runtime.providerId);
+      if (provider.kind === 'codex' && runtime.customModel)
+        throw new Fault(`${item.name}: 官方 Provider 必须从模型列表选择`, 409);
+      const old = prevById.get(item.id);
+      if (
+        old?.agentKind === 'codex' &&
+        this.profileKey(runtime) === this.profileKey(executionProfileToRuntimeProfile(old))
+      )
+        continue;
+      const cached = this.discoveries.get(provider.id);
+      const discovery =
+        cached && Date.now() - cached.at < this.freshnessMs ? cached.value : undefined;
+      const model = discovery?.ok
+        ? discovery.models.find((m) => m.id === runtime.model)
+        : undefined;
+      if (provider.kind === 'custom' && !model && !runtime.customModel)
+        throw new Fault(
+          `${item.name}: ${discovery?.ok ? '模型不在发现列表中' : (discovery?.error ?? '请刷新模型列表')}；请明确选择“自定义模型 ID”`,
+          409,
+        );
+      if (provider.kind === 'codex' && discovery?.ok && !model)
+        throw new Fault(`${item.name}: 模型不可用：${runtime.model}`, 409);
+      if (model?.reasoningEfforts && !model.reasoningEfforts.includes(runtime.effort))
+        throw new Fault(`${item.name}: 模型不支持推理档位 ${runtime.effort}`, 409);
+      const checkedAt = this.verified.get(this.profileKey(runtime)) ?? 0;
+      if (Date.now() - checkedAt >= this.freshnessMs)
+        warnings.push(
+          `${item.name}: ${provider.name} / ${runtime.model} 未完成运行时验证；${discovery && !discovery.ok ? discovery.error + '；' : ''}此配置将在首次 Run 验证上游兼容性`,
+        );
+    }
+    return warnings;
+  }
+  async checkExecutionProfile(input: unknown, agents: AgentRuntime) {
+    const parsed = executionProfileInputSchema.parse(input) as ExecutionProfileInput;
+    if (parsed.agentKind === 'codex') {
+      const checked = await this.checkProfile(
+        executionProfileToRuntimeProfile({ ...parsed, id: parsed.id ?? 'check' }),
+      );
+      return { ok: true, profile: parsed, checked: checked.profile };
+    }
+    const models = await agents.models('omp');
+    const matched = models.find(
+      (model) =>
+        model.id === parsed.model && (!model.provider || model.provider === parsed.providerId),
+    );
+    if (!matched && !parsed.customModel) {
+      throw new Fault(
+        `OMP 模型列表中未找到 ${parsed.providerId}/${parsed.model}；请从列表选择或启用自定义模型`,
+        409,
+      );
+    }
+    if (
+      matched?.reasoningEfforts?.length &&
+      !matched.reasoningEfforts.includes(parsed.effort)
+    ) {
+      throw new Fault(`模型 ${parsed.model} 不支持推理档位 ${parsed.effort}`, 409);
+    }
+    return { ok: true, profile: parsed };
   }
   private validateAssignments(profiles: Settings['profiles'], previous: Settings['profiles']) {
     const warnings: string[] = [];

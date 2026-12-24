@@ -10,7 +10,7 @@ import { Previews } from '../src/server/preview.ts';
 import { createApp } from '../src/server/app.ts';
 import { profileProtocol } from '../tests/profile-protocol.ts';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { choosePreference } from './browser-preferences.ts';
+import { choosePreference, settingsPage } from './browser-preferences.ts';
 import {
   backToWork,
   clickInSidebar,
@@ -166,6 +166,7 @@ export async function checkMaintenance(sharedBrowser?: Browser) {
     await page.getByRole('status').getByText('Loading panel…', { exact: true }).waitFor();
     await page.screenshot({ path: resolve(artifacts, 'maintenance-loading.png') });
     release();
+    await settingsPage(page.locator('.modal'), 'team');
     await page.getByLabel('Global execution limit').waitFor();
     assert.ok(
       scripts.some((url) => /\/settings-panel-/.test(url)),
@@ -201,6 +202,7 @@ export async function checkMaintenance(sharedBrowser?: Browser) {
     assert.equal(await page.getByLabel('Message to Coordinator').inputValue(), pmDraft);
     const loaded = scripts.length;
     await page.getByRole('button', { name: 'Runtime settings', exact: true }).click();
+    await settingsPage(page.locator('.modal'), 'team');
     await page.getByLabel('Global execution limit').waitFor();
     assert.equal(scripts.length, loaded, 'reopening uses the loaded module');
     await page.keyboard.press('Escape');
@@ -347,6 +349,7 @@ export async function checkMaintenance(sharedBrowser?: Browser) {
           });
           await backToWork(page);
           await clickInSidebar(page, locale === 'en' ? 'Runtime settings' : '运行设置');
+          await settingsPage(page.locator('.modal'), 'team');
           await page
             .getByLabel(locale === 'en' ? 'Global execution limit' : '全局并行执行上限')
             .waitFor();
@@ -367,8 +370,8 @@ export async function checkMaintenance(sharedBrowser?: Browser) {
     await card.click();
     await dialog.locator('.historical-completion').waitFor();
     await openPage(page, 'project');
-    await page.getByRole('button', { name: 'Project model settings', exact: true }).click();
-    await page.locator('.runtime-settings').waitFor();
+    await page.getByRole('button', { name: 'Project execution profiles', exact: true }).click();
+    await page.locator('.exec-profiles-manager').waitFor();
     await page.keyboard.press('Escape');
     // Classify each Incident independently, even when several belong to the same Task.
     await openPage(page, 'conversation');
@@ -569,7 +572,7 @@ export async function checkMaintenance(sharedBrowser?: Browser) {
           await open();
         }
         await failure
-          .locator(panel === 'settings-panel' ? '.runtime-settings' : '.historical-completion')
+          .locator(panel === 'settings-panel' ? '.settings-layout' : '.historical-completion')
           .waitFor();
         assert.ok(recoveredRequests > 0, 'recovery fetches a fresh production module URL');
         if (panel === 'settings-panel') {

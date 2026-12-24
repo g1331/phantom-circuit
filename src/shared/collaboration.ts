@@ -1,4 +1,4 @@
-import type { ProfileName } from './types.ts';
+import type { ExecutionCapability, ExecutionSelection, ProfileName } from './types.ts';
 
 /** Native input identity includes its revision; edits are new inputs, polling is not. */
 export interface FollowUp {
@@ -37,6 +37,9 @@ export interface Collaboration {
   requestKey: string;
   objective: string;
   profile: Exclude<ProfileName, 'pm' | 'review'>;
+  capability?: ExecutionCapability;
+  preferredProfileId?: string;
+  executionProfile?: ExecutionSelection;
   mode: 'read' | 'write';
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   worktree?: string;

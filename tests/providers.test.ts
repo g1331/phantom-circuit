@@ -30,6 +30,9 @@ test('saving unchanged, ordinary and new role settings does not launch a backend
     modify();
     const response = await request('PATCH', '/settings', next);
     assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual(store.settings().profiles, next.profiles);
+    assert.equal(store.settings().globalDevLimit, next.globalDevLimit);
+    next.executionProfiles = store.settings().executionProfiles;
     assert.deepEqual(store.settings(), next);
   }
   const project = store.createProject('Offline settings', '');
@@ -116,12 +119,14 @@ test('explicit configuration checks validate effective assignments without savin
   const saved = await request('PATCH', '/settings', next);
   assert.equal(saved.statusCode, 200, saved.body);
   assert.deepEqual(saved.json().warnings, []);
+  const persisted = store.settings();
+  assert.deepEqual(persisted.profiles, next.profiles);
   assert.equal(
     (await request('POST', '/providers/codex/check-profile', { ...profile, effort: 'unknown' }))
       .statusCode,
     409,
   );
-  assert.deepEqual(store.settings(), next);
+  assert.deepEqual(store.settings(), persisted);
 });
 
 test('saving against discovered capabilities is local, atomic and never calls the model upstream', async (t) => {
@@ -155,10 +160,12 @@ test('saving against discovered capabilities is local, atomic and never calls th
   assert.equal(calls, 0);
   await request('POST', `/providers/${provider.id}/models`, {});
   assert.equal((await request('PATCH', '/settings', next)).statusCode, 200);
-  const bad = structuredClone(next);
+  const persisted = store.settings();
+  assert.deepEqual(persisted.profiles, next.profiles);
+  const bad = structuredClone(persisted);
   bad.profiles.pm.effort = 'high';
   assert.equal((await request('PATCH', '/settings', bad)).statusCode, 409);
-  assert.deepEqual(store.settings(), next);
+  assert.deepEqual(store.settings(), persisted);
   assert.equal(calls, 1, 'saving only reads cached capabilities');
   await request('PATCH', `/providers/${provider.id}`, { apiKey: 'new-cache-fixture' });
   const changed = structuredClone(next);
@@ -217,12 +224,13 @@ test('HTTP profile validation is atomic and custom fallback retains explicit fir
   const next = store.settings();
   next.profiles.pm.effort = 'low';
   assert.equal((await request('PATCH', '/settings', next)).statusCode, 200);
+  const persisted = store.settings();
   assert.equal(store.project(project.id).profiles.pm.effort, 'medium');
-  const invalid = structuredClone(next);
+  const invalid = structuredClone(persisted);
   invalid.profiles.review.effort = 'unknown';
   await request('POST', '/providers/codex/models', {});
   assert.equal((await request('PATCH', '/settings', invalid)).statusCode, 409);
-  assert.deepEqual(store.settings(), next);
+  assert.deepEqual(store.settings(), persisted);
   const upstream = createServer((_req, res) => {
     res.writeHead(404);
     res.end();
