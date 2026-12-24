@@ -42,6 +42,15 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
   );
   const prUrl = deliveryPRUrl(task);
   const maintenance = task.maintenanceOrigin;
+  const maintenanceLabel = maintenance
+    ? maintenance.kind === 'issue'
+      ? `GitHub Issue #${maintenance.issue?.number ?? task.issue}`
+      : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}${
+          maintenance.ci
+            ? ` (${maintenance.ci.branch}@${maintenance.ci.headSha.slice(0, 7)} · ${maintenance.ci.conclusion})`
+            : ''
+        }`
+    : undefined;
   const hasFacts =
     task.issueOrigin ||
     maintenance ||
@@ -74,9 +83,7 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                 </a>
               ) : maintenance ? (
                 <a href={maintenance.url} target="_blank" rel="noreferrer">
-                  {maintenance.kind === 'issue'
-                    ? `GitHub Issue #${maintenance.issue?.number ?? task.issue}`
-                    : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}`}
+                  {maintenanceLabel}
                 </a>
               ) : (
                 <span>{task.issueOrigin ? 'GitHub' : t('flow.sourceWeb')}</span>
@@ -111,9 +118,7 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                 ) : maintenance ? (
                   <a href={maintenance.url} target="_blank" rel="noreferrer">
                     <Github size={15} />
-                    {maintenance.kind === 'issue'
-                      ? `GitHub Issue #${maintenance.issue?.number ?? task.issue}`
-                      : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}`}
+                    {maintenanceLabel}
                   </a>
                 ) : (
                   <span>
@@ -130,7 +135,49 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                   <a href={routeHref({ page: 'sources', projectId: task.projectId })}>
                     {maintenance.ruleName} · v{maintenance.policyVersion}
                   </a>
-                  <span> · {maintenance.scope}</span>
+                  {' · '}
+                  <code>{maintenance.authorizationVersionId}</code>
+                  {' · '}
+                  {maintenance.scope}
+                </dd>
+              </div>
+            )}
+            {maintenance?.kind === 'ci' &&
+              maintenance.ci?.failedJobs &&
+              maintenance.ci.failedJobs.length > 0 && (
+                <div>
+                  <dt>{t('maintenance.ciFailedJobs')}</dt>
+                  <dd>
+                    {maintenance.ci.failedJobs.map((job, index) => (
+                      <span key={job.id}>
+                        {index > 0 && ' · '}
+                        {job.url ? (
+                          <a href={job.url} target="_blank" rel="noreferrer">
+                            {job.name} ({job.conclusion})
+                          </a>
+                        ) : (
+                          `${job.name} (${job.conclusion})`
+                        )}
+                      </span>
+                    ))}
+                  </dd>
+                </div>
+              )}
+            {maintenance?.kind === 'ci' && (task.issue || task.issueRegistration?.mode === 'none') && (
+              <div>
+                <dt>{t('maintenance.trackingIssue')}</dt>
+                <dd>
+                  {task.issue ? (
+                    task.issueUrl ? (
+                      <a href={task.issueUrl} target="_blank" rel="noreferrer">
+                        Issue #{task.issue}
+                      </a>
+                    ) : (
+                      <span>Issue #{task.issue}</span>
+                    )
+                  ) : (
+                    <span>{t('maintenance.noIssueMode')}</span>
+                  )}
                 </dd>
               </div>
             )}

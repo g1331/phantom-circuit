@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { SourceActor } from './intake.ts';
-import type { Task } from './types.ts';
+import type { MessageDescriptor, Task } from './types.ts';
 
 export const maintenanceRuleInput = z
   .object({
@@ -29,6 +29,27 @@ export interface MaintenanceRule extends Omit<
   author: 'user';
 }
 
+export interface MaintenanceFailedJob {
+  id: number;
+  name: string;
+  conclusion: string;
+  url?: string;
+}
+
+export interface MaintenanceWorkflowSnapshot {
+  workflowId: number;
+  workflowName?: string;
+  branch: string;
+  latestRunId?: number;
+  latestRunAttempt?: number;
+  latestHeadSha?: string;
+  latestStatus?: string;
+  latestConclusion?: string | null;
+  latestEvent?: string;
+  updatedAt?: string;
+  checkedAt: string;
+}
+
 export interface MaintenanceCandidate {
   id: string;
   /** Logical candidate identity independent of body/attempt revision. */
@@ -51,9 +72,11 @@ export interface MaintenanceCandidate {
   actor?: SourceActor;
   head?: string;
   branch?: string;
+  defaultBranchHeadSha?: string;
   workflowId?: number;
   runAttempt?: number;
   conclusion?: string;
+  failedJobs?: MaintenanceFailedJob[];
   pullRequests: number[];
   selfGenerated: boolean;
   evidence: unknown;
@@ -95,6 +118,7 @@ export interface MaintenanceAuthorization {
     headSha: string;
     conclusion: string;
     url: string;
+    failedJobs?: MaintenanceFailedJob[];
   };
 }
 
@@ -120,13 +144,19 @@ export interface MaintenanceObservation {
   mode: MaintenanceRule['mode'];
   createdAt: string;
   updatedAt?: string;
-  judgments: { condition: string; matched: boolean }[];
+  judgments: {
+    condition: string;
+    matched: boolean;
+    code?: string;
+    params?: Record<string, string | number>;
+  }[];
   sourceAgeMinutes: number;
   proposedScope: string;
   recommendation: string;
   wouldAccept: boolean;
   execution: MaintenanceExecutionState;
   executionReason?: string;
+  executionCode?: string;
   messageId?: string;
   clarificationId?: string;
   holdReasons: string[];
@@ -166,6 +196,7 @@ export interface MaintenanceLinkedWork {
   control: Task['control'];
   pausedByUser?: boolean;
   blocked?: string;
+  blockedDescriptor?: MessageDescriptor;
   issue?: number;
   issueUrl?: string;
   pr?: number;
@@ -173,6 +204,7 @@ export interface MaintenanceLinkedWork {
   completion?: Task['completion'];
   authorizationStatus: 'valid' | 'held' | 'historical';
   authorizationReason?: string;
+  authorizationCode?: string;
 }
 
 export interface MaintenanceHealth {
@@ -180,6 +212,9 @@ export interface MaintenanceHealth {
   checkedAt: string;
   status: 'healthy' | 'unavailable';
   reason?: string;
+  defaultBranch?: string;
+  defaultBranchHeadSha?: string;
+  workflows?: Record<string, MaintenanceWorkflowSnapshot>;
 }
 
 export interface MaintenancePage {

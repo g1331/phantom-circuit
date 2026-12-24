@@ -82,6 +82,7 @@ export function taskPrompt(task: Task) {
               kind: task.maintenanceOrigin.kind,
               scope: task.maintenanceOrigin.scope,
               url: task.maintenanceOrigin.url,
+              ...(task.maintenanceOrigin.ci ? { ci: task.maintenanceOrigin.ci } : {}),
             },
           }
         : {}),

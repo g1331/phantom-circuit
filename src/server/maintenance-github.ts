@@ -2,12 +2,31 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { SourceActor } from '../shared/intake.ts';
 import type { Repo } from '../shared/types.ts';
-import type { MaintenanceCandidate, MaintenanceReply } from '../shared/maintenance.ts';
+import type {
+  MaintenanceCandidate,
+  MaintenanceFailedJob,
+  MaintenanceReply,
+  MaintenanceWorkflowSnapshot,
+} from '../shared/maintenance.ts';
 import { sourceCommentSchema } from './intake-github.ts';
 import { Fault, now } from './store.ts';
 
 type Read = (endpoint: string) => Promise<unknown>;
 type ApiRead = (endpoint: string, method?: string, body?: unknown) => Promise<unknown>;
+
+export interface MaintenanceCiSnapshot {
+  defaultBranch: string;
+  defaultBranchHeadSha: string;
+  workflows: Record<string, MaintenanceWorkflowSnapshot>;
+}
+
+export interface MaintenanceCiFreshnessResult {
+  defaultBranch: string;
+  defaultBranchHeadSha: string;
+  totalCount: number;
+  workflow?: MaintenanceWorkflowSnapshot;
+  checkedAt: string;
+}
 
 const actor = z.object({ id: z.number().int().positive(), login: z.string(), type: z.string() });
 const issue = z.object({
@@ -42,6 +61,59 @@ const run = z.object({
   actor,
   pull_requests: z.array(z.object({ number: z.number() })),
 });
+const branchTip = z.object({
+  commit: z.object({ sha: z.string().min(1) }),
+});
+const job = z.object({
+  id: z.number().int().positive(),
+  name: z.string(),
+  status: z.string(),
+  conclusion: z.string().nullable(),
+  html_url: z.url().nullable().optional(),
+});
+
+const FAILING_CI_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'action_required',
+  'startup_failure',
+]);
+
+const PASSING_JOB_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+
+function isGenuineDefaultBranchRun(
+  item: z.infer<typeof run>,
+  defaultBranch: string,
+  repoSlug: string,
+): boolean {
+  return (
+    item.head_branch === defaultBranch &&
+    item.event !== 'pull_request' &&
+    item.event !== 'pull_request_target' &&
+    (!item.head_repository?.full_name ||
+      item.head_repository.full_name.toLowerCase() === repoSlug.toLowerCase())
+  );
+}
+
+function toWorkflowSnapshot(
+  item: z.infer<typeof run>,
+  defaultBranch: string,
+  checkedAt: string,
+): MaintenanceWorkflowSnapshot {
+  return {
+    workflowId: item.workflow_id,
+    workflowName: item.name,
+    branch: defaultBranch,
+    latestRunId: item.id,
+    latestRunAttempt: item.run_attempt,
+    latestHeadSha: item.head_sha,
+    latestStatus: item.status,
+    latestConclusion: item.conclusion,
+    ...(item.event ? { latestEvent: item.event } : {}),
+    updatedAt: item.updated_at,
+    checkedAt,
+  };
+}
 
 const toSourceActor = (value: z.infer<typeof actor>): SourceActor => ({
   id: value.id,
@@ -67,6 +139,7 @@ export async function readMaintenanceCandidates(
   read: Read,
   repo: Repo,
   kinds: Set<'issue' | 'ci'>,
+  captureCiSnapshot?: (snapshot: MaintenanceCiSnapshot) => void,
 ): Promise<MaintenanceCandidate[]> {
   const observedAt = now();
   const result: MaintenanceCandidate[] = [];
@@ -119,6 +192,11 @@ export async function readMaintenanceCandidates(
     const { default_branch: defaultBranch } = z
       .object({ default_branch: z.string().min(1) })
       .parse(await read(`repos/${repo.github}`));
+    const {
+      commit: { sha: defaultBranchHeadSha },
+    } = branchTip.parse(
+      await read(`repos/${repo.github}/branches/${encodeURIComponent(defaultBranch)}`),
+    );
     const workflows = await pages(
       read,
       `repos/${repo.github}/actions/workflows`,
@@ -126,39 +204,68 @@ export async function readMaintenanceCandidates(
         .object({ workflows: z.array(z.object({ id: z.number() })) })
         .transform((value) => value.workflows),
     );
+    const workflowSnapshots: Record<string, MaintenanceWorkflowSnapshot> = {};
     for (const workflow of workflows) {
-      // Read the newest run, including success/pending, instead of paging years of CI history.
+      // Read a bounded single page so fork PR runs targeting the default branch name
+      // cannot blind the newest genuine default-branch run underneath them.
       const response = z
         .object({ total_count: z.number().int().nonnegative(), workflow_runs: z.array(run) })
         .parse(
           await read(
             `repos/${repo.github}/actions/workflows/${workflow.id}/runs` +
-              `?branch=${encodeURIComponent(defaultBranch)}&per_page=1`,
+              `?branch=${encodeURIComponent(defaultBranch)}&per_page=20`,
           ),
         );
-      const item = response.workflow_runs[0];
-      if (!item) {
+      if (!response.workflow_runs.length) {
         if (response.total_count) throw new Fault('默认分支 CI 最新结果缺失', 502);
         continue;
       }
-      if (item.workflow_id !== workflow.id) throw new Fault('CI 工作流身份不一致', 502);
-      if (
-        item.head_branch !== defaultBranch ||
-        item.event === 'pull_request' ||
-        item.event === 'pull_request_target' ||
-        (item.head_repository?.full_name &&
-          item.head_repository.full_name.toLowerCase() !== repo.github.toLowerCase()) ||
-        item.status !== 'completed' ||
-        !['failure', 'timed_out', 'action_required', 'startup_failure'].includes(
-          item.conclusion ?? '',
-        )
-      )
+      if (response.workflow_runs.some((entry) => entry.workflow_id !== workflow.id))
+        throw new Fault('CI 工作流身份不一致', 502);
+      const item = response.workflow_runs.find((entry) =>
+        isGenuineDefaultBranchRun(entry, defaultBranch, repo.github),
+      );
+      if (!item) continue;
+      workflowSnapshots[`${workflow.id}:${defaultBranch}`] = toWorkflowSnapshot(
+        item,
+        defaultBranch,
+        observedAt,
+      );
+      if (item.status !== 'completed' || !FAILING_CI_CONCLUSIONS.has(item.conclusion ?? ''))
         continue;
       const pulls = await pages(
         read,
         `repos/${repo.github}/commits/${encodeURIComponent(item.head_sha)}/pulls?state=all`,
         z.array(z.object({ number: z.number(), state: z.enum(['open', 'closed']) })),
       );
+      const jobsResponse = z
+        .object({ jobs: z.array(job) })
+        .parse(await read(`repos/${repo.github}/actions/runs/${item.id}/jobs?per_page=100`));
+      const failedJobs: MaintenanceFailedJob[] = jobsResponse.jobs
+        .filter(
+          (entry) =>
+            entry.status === 'completed' &&
+            entry.conclusion !== null &&
+            !PASSING_JOB_CONCLUSIONS.has(entry.conclusion),
+        )
+        .slice(0, 20)
+        .map((entry) => ({
+          id: entry.id,
+          name: entry.name,
+          conclusion: entry.conclusion ?? 'failure',
+          ...(entry.html_url ? { url: entry.html_url } : {}),
+        }));
+      const jobLines = failedJobs.map(
+        (entry) => `- ${entry.name} (${entry.conclusion})${entry.url ? `: ${entry.url}` : ''}`,
+      );
+      const body = [
+        `Workflow: ${item.name} (#${item.workflow_id})`,
+        `Branch: ${item.head_branch}`,
+        `Commit: ${item.head_sha}`,
+        `Run: #${item.id} (attempt ${item.run_attempt}) — ${item.conclusion}`,
+        `URL: ${item.html_url}`,
+        ...(jobLines.length ? ['Failed jobs:', ...jobLines] : []),
+      ].join('\n');
       capture({
         kind: 'ci',
         candidateKey: `${repo.id}:ci:${item.workflow_id}:${item.head_branch}:${item.head_sha}`,
@@ -166,14 +273,16 @@ export async function readMaintenanceCandidates(
         workflowId: item.workflow_id,
         runAttempt: item.run_attempt,
         conclusion: item.conclusion ?? undefined,
+        defaultBranchHeadSha,
+        failedJobs,
         actor: toSourceActor(item.actor),
         title: item.name,
-        body: `${item.name}: ${item.conclusion}`,
+        body,
         url: item.html_url,
         sourceAt: item.updated_at,
         selectorValues: [item.name],
         head: item.head_sha,
-        branch: item.head_branch,
+        branch: item.head_branch!,
         pullRequests: [
           ...new Set([
             ...item.pull_requests.map((pr) => pr.number),
@@ -181,11 +290,61 @@ export async function readMaintenanceCandidates(
           ]),
         ],
         selfGenerated: item.actor.type !== 'User',
-        evidence: { defaultBranch, run: item, pulls },
+        evidence: { defaultBranch, defaultBranchHeadSha, run: item, pulls, failedJobs },
       });
     }
+    captureCiSnapshot?.({
+      defaultBranch,
+      defaultBranchHeadSha,
+      workflows: workflowSnapshots,
+    });
   }
   return result;
+}
+
+/** Targeted live check of default-branch HEAD tip & newest workflow run before merge/continuation. */
+export async function readMaintenanceCiFreshness(
+  read: Read,
+  repo: Repo,
+  ci: { workflowId: number; branch: string },
+): Promise<MaintenanceCiFreshnessResult> {
+  const checkedAt = now();
+  const {
+    commit: { sha: defaultBranchHeadSha },
+  } = branchTip.parse(
+    await read(`repos/${repo.github}/branches/${encodeURIComponent(ci.branch)}`),
+  );
+  const response = z
+    .object({ total_count: z.number().int().nonnegative(), workflow_runs: z.array(run) })
+    .parse(
+      await read(
+        `repos/${repo.github}/actions/workflows/${ci.workflowId}/runs` +
+          `?branch=${encodeURIComponent(ci.branch)}&per_page=20`,
+      ),
+    );
+  if (!response.workflow_runs.length) {
+    if (response.total_count) throw new Fault('默认分支 CI 最新结果缺失', 502);
+    return {
+      defaultBranch: ci.branch,
+      defaultBranchHeadSha,
+      totalCount: 0,
+      checkedAt,
+    };
+  }
+  if (response.workflow_runs.some((entry) => entry.workflow_id !== ci.workflowId))
+    throw new Fault('CI 工作流身份不一致', 502);
+  const item = response.workflow_runs.find((entry) =>
+    isGenuineDefaultBranchRun(entry, ci.branch, repo.github),
+  );
+  if (!item)
+    throw new Fault('默认分支 CI 最新运行列表中未找到真实默认分支记录，无法确认失败是否仍有效', 502);
+  return {
+    defaultBranch: ci.branch,
+    defaultBranchHeadSha,
+    totalCount: response.total_count,
+    workflow: toWorkflowSnapshot(item, ci.branch, checkedAt),
+    checkedAt,
+  };
 }
 
 export async function findMaintenanceReply(

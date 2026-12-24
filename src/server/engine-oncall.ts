@@ -371,15 +371,20 @@ export async function runOncall(host: EngineHost, run: Run, incidentId: string) 
     )
       return;
     if (maintenanceHold) {
-      if (current.control === 'active') {
-        const code =
-          maintenanceCheck && !maintenanceCheck.ok
+      const code =
+        error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
+          ? error.descriptor.code
+          : maintenanceCheck && !maintenanceCheck.ok
             ? maintenanceCheck.code
             : 'maintenance_authority_invalid';
+      if (code === 'maintenance_admission_paused') return;
+      if (current.control === 'active') {
         const detail =
-          maintenanceCheck && !maintenanceCheck.ok
-            ? maintenanceCheck.reason
-            : host.pauseReason(error);
+          error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
+            ? error.message
+            : maintenanceCheck && !maintenanceCheck.ok
+              ? maintenanceCheck.reason
+              : host.pauseReason(error);
         host.store.updateTaskControl(
           current.id,
           {

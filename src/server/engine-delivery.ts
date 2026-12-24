@@ -31,10 +31,17 @@ import {
 export async function finalize(host: EngineHost, task: Task) {
   await host.collectFeedback(task);
   task = host.store.task(task.id);
-  if (task.maintenanceOrigin)
-    host.store.assertMaintenanceAuthority(task.maintenanceOrigin, 'external_write', {
-      taskId: task.id,
-    });
+  if (task.maintenanceOrigin) {
+    const check = host.store.revalidateMaintenanceAuthority(
+      task.maintenanceOrigin,
+      'external_write',
+      { taskId: task.id },
+    );
+    if (!check.ok) {
+      if (check.code === 'maintenance_admission_paused') return;
+      throw new Fault(check.reason, 409, { code: check.code, detail: check.reason });
+    }
+  }
   if (task.pendingFeedback?.length || new FollowUps(host.store).queued(task.id).length) return;
   if (!mergeReady(task)) throw new Fault('缺少当前版本的测试或 Policy 2 评审证据');
   const pr = await host.github.pull(task);
@@ -68,10 +75,19 @@ export async function finalize(host: EngineHost, task: Task) {
     !mergeReady(accepted)
   )
     return;
-  if (accepted.maintenanceOrigin)
-    host.store.assertMaintenanceAuthority(accepted.maintenanceOrigin, 'external_write', {
-      taskId: accepted.id,
-    });
+  if (accepted.maintenanceOrigin) {
+    if (accepted.maintenanceOrigin.kind === 'ci')
+      await host.maintenance.refreshCiFreshness(accepted);
+    const check = host.store.revalidateMaintenanceAuthority(
+      accepted.maintenanceOrigin,
+      'external_write',
+      { taskId: accepted.id },
+    );
+    if (!check.ok) {
+      if (check.code === 'maintenance_admission_paused') return;
+      throw new Fault(check.reason, 409, { code: check.code, detail: check.reason });
+    }
+  }
   task = host.store.updateTask(task.id, {
     mergeApproval: { head: task.head!, base: task.base! },
   });
@@ -246,7 +262,13 @@ export async function completed(host: EngineHost, task: Task) {
     );
     if (!check.ok) {
       if (check.code === 'maintenance_admission_paused') return;
-      host.block(task.id, check.reason);
+      if (!latest.pausedByUser && latest.control === 'active')
+        host.block(
+          task.id,
+          check.reason,
+          { source: 'host', reason: 'maintenance_authority_invalid' },
+          { code: check.code, detail: check.reason },
+        );
       return;
     }
   }

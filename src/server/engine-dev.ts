@@ -278,13 +278,19 @@ export async function develop(host: EngineHost, run: Run) {
     const maintenanceHold =
       e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
     if (maintenanceHold) {
+      if (e.descriptor?.code === 'maintenance_admission_paused') return;
       const current = host.store.task(run.taskId!);
-      if (!current.pausedByUser)
-        host.block(run.taskId!, e.message, {
-          source: 'host',
-          reason: 'maintenance_authority_invalid',
-          runId: run.id,
-        });
+      if (!current.pausedByUser && current.control === 'active')
+        host.block(
+          run.taskId!,
+          e.message,
+          {
+            source: 'host',
+            reason: 'maintenance_authority_invalid',
+            runId: run.id,
+          },
+          e.descriptor,
+        );
       return;
     }
     host.block(run.taskId!, String(e), {

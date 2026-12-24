@@ -1,11 +1,10 @@
 # An event-driven development team with a visual workbench
 
-Status: M1, M2, M3 rule management/observation, and M3 automatic Issue maintenance are implemented
-and verified through the host checks below (live isolated real-GitHub Issue acceptance evidence
-will be recorded in the M3 section upon isolated acceptance completion). M3 default-branch CI
-auto-repair (Issue #109) and M4 remain planned; CI rules in `auto` mode remain observation-only.
-Existing installations require an explicit update; source integration does not change a running
-service.
+Status: M1, M2 (including manageable execution profiles and dynamic hiring), and full M3
+(versioned maintenance rules, observation, automatic Issue maintenance, and default-branch CI
+auto-repair) are implemented and accepted through the host checks, independent reviews, and
+isolated live GitHub acceptance evidence below. M4 remains planned. Existing installations require
+an explicit update; source integration does not change a running service.
 
 The user wants Phantom Circuit to adopt the organizing principles of
 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4),
@@ -141,9 +140,9 @@ Sources combines receiving health with repository, sender, command, and cutoff c
 Settings groups model execution, team instructions, repositories, documents, and run history.
 Connected sources include Web requests, authorized GitHub Issues, and M2's repository-enabled
 feedback from bound Issues, PRs, reviews, and CI. Sources also contains M3 maintenance rules,
-version history, candidate observations, linked work, authorization basis, and original-Issue reply
-status; automatic execution is enabled for `auto` Issue rules, while default-branch CI rules remain
-observation-only until Issue #109.
+version history, candidate observations, linked work, authorization basis, and GitHub result-reply
+status; automatic execution is enabled for both `auto` Issue rules and `auto` default-branch CI
+rules.
 
 Acceptance:
 
@@ -442,11 +441,82 @@ running service, `C:\Users\admin\.phantom`, and `master`):
   (history `[2, 1]`) retained historical observation-to-Task/reply traceability with zero
   duplicate Tasks or replies.
 
-#### Remaining automatic CI increment (Issue #109)
+#### Automatic default-branch CI repair increment (Issue #109)
 
-Default-branch CI automatic repair (`kind === 'ci'`, `mode === 'auto'`) remains planned for
-Issue #109; CI rules saved in `auto` mode remain observation-only with zero execution or outbound
-writes. The M3 direction and acceptance criteria below remain authoritative across both increments:
+Default-branch CI rules saved in `auto` mode (`AUTOMATIC_MAINTENANCE_KINDS = ['issue', 'ci']`)
+now execute through the same `Store`, `Engine`, `Task`, `Run`, and `Operation` lifecycle without
+introducing a second work scheduler:
+
+- **Default-branch CI provenance & freshness polling**: `readMaintenanceCandidates` queries
+  GitHub's default branch, its current tip SHA (`repos/:owner/:repo/branches/:defaultBranch`),
+  and a bounded single page per workflow (`workflows/:id/runs?branch=:defaultBranch&per_page=20`),
+  excluding `pull_request` / `pull_request_target` events and foreign `head_repository` fork runs
+  so fork PRs targeting the default branch name cannot spoof or blind genuine default-branch CI.
+  Newer passing or pending runs supersede old failures and update the retained workflow health
+  snapshot. For failing latest runs only, the adapter fetches bounded failed jobs
+  (`runs/:id/jobs?per_page=100`, up to 20) into candidate evidence without spending model turns
+  while waiting for `minimumAgeMinutes`. Failures whose `head_sha !== defaultBranchHeadSha` fail
+  the freshness judgment (`默认分支已推进到新提交`) and stay local observations.
+- **Bound-PR routing, deduplication & self-repair suppression**: Bound-PR CI stays exclusively on
+  M2 `GitHubFollowUps` (excluded by `pullRequests.length > 0` plus event/repository guards).
+  Logical dedup (`${repoId}:ci:${workflowId}:${branch}:${headSha}`) and an active-workflow guard
+  link repeated polls, re-runs, and subsequent failing commits on the same `(repoId, 'ci', workflowId, branch)`
+  to the active unfinished repair Task instead of spawning competing Tasks. Self-triggered runs
+  from host merges are suppressed via `isHostMergedCommit` (`task.head`,
+  `task.deliveryRevision?.commit`, `task.remoteMerge?.mergeCommit`, and `merge-pr` Operation
+  `merge_commit_sha`) even when merged under the user's `gh` token.
+- **Freshness revalidation across continuation & pre-merge `finalize`**:
+  `validateKindFreshness(auth, phase)` runs inside `revalidateMaintenanceAuthority` across
+  `assess`, `create`, `continue`, and `external_write`. During `scan()`, newly observed passing
+  runs or default-branch HEAD drift invalidate in-flight assessments (`held_stale`) and cleanly
+  pause unmerged CI repair Tasks (`pausedByUser: false`, preserving `pausedByUser: true` and
+  historical records without spurious Incidents). Immediately before host merge in `finalize()`,
+  `refreshCiFreshness` performs a live check of the default-branch HEAD SHA and newest workflow
+  run so an already-resolved failure never merges an obsolete repair.
+- **PR #116 Issue registration & confirmed result replies**: CI repair Tasks keep
+  `hasImportedIssue(task) === false` and preserve PR #116 `registrationDecision` validation.
+  Default `{ mode: 'issue', basis: 'default' }` publishes a tracking Issue containing the CI run
+  URL, checked commit SHA, rule version (`authorizationVersionId`), permitted repair scope, and
+  failed jobs; adopted team no-Issue agreements (`{ mode: 'none', basis: 'team', quote, section }`)
+  keep requirements and CI provenance inside the PR body (`issueFree(task) === true`). Final
+  delivery queues one reconcilable `MaintenanceReply` targeting `task.issue ? 'issue' : 'pr'`
+  via the Operation ledger (`maintenance-reply:<id>`). Out-of-scope `no_action` judgments stay
+  local with zero unsolicited GitHub writes and suppress re-run loops on the same broken commit.
+- **Workbench traceability (1280 px & 390 px, `zh-CN` & `en`)**: Sources and linked Task views
+  display both Issue and CI `auto` modes active, CI workflow/branch/short-SHA/conclusion/failed-job
+  details, rule version & scope provenance, tracking Issue or PR-only delivery status, and target-
+  labeled result replies (`Original Issue #N` vs `Tracking Issue #N` / `Delivery PR #N`) with
+  localized English rendering.
+
+Live isolated CI acceptance evidence (`acceptance/m3-ci-repair`): ran in an isolated temporary
+Store/workspace instance against `g1331/phantom-circuit` targeting `acceptance/m3-ci-repair`
+(using manageable Codex execution profiles from Issue #115 with zero fixed role slots, while
+preserving the user's running service, `C:\Users\admin\.phantom`, and `master`):
+
+- Initial `push` workflow run
+  [#51526031095](https://github.com/g1331/phantom-circuit/actions/runs/51526031095) (`M3 isolated
+  CI acceptance`) failed at `51f061ab59fb4cbe21b7b17a777fae59dd385548` on job
+  [`m3-ci-real-acceptance`](https://github.com/g1331/phantom-circuit/actions/runs/51526031095/job/159240873569).
+- An `observe` rule (v1 `1d5b8e1a-f6ba-44d7-b314-998fc79554dc`) recorded the failing candidate
+  with `wouldAccept: true` and captured the failed job details with zero Tasks, Runs, or outbound
+  GitHub Operations.
+- Upgrading the rule to `auto` (v2 `90916d53-d92e-4758-b349-d2b6ca722623`, history `[2, 1]`)
+  admitted one CI repair Task via real Codex models (`Codex Core` `gpt-6.2-sol` for coordination
+  and ownership, `Primary Reviewer` `gpt-6.2-astra` for independent review), published tracking
+  [Issue #126](https://github.com/g1331/phantom-circuit/issues/126), opened repair
+  [PR #127](https://github.com/g1331/phantom-circuit/pull/127) at fixed revision
+  `cf54fd7c05ffe5da2d2bc12c09755dcaadf3c505`, passed local validation, real GitHub Actions
+  `pull_request` checks, independent fixed-revision review, and live pre-merge freshness
+  revalidation, and host squash-merged into `acceptance/m3-ci-repair`
+  (`271ba339ec633bc4e904ed54b2e1c28ed30c3f9d`).
+- Tracking Issue #126 closed as `completed` with exactly one confirmed Operation-ledger
+  [result reply](https://github.com/g1331/phantom-circuit/issues/126#issuecomment-8023534255);
+  the post-merge `push` workflow run
+  [#51526929164](https://github.com/g1331/phantom-circuit/actions/runs/51526929164) at
+  `271ba339ec633bc4e904ed54b2e1c28ed30c3f9d` succeeded (`conclusion: "success"`). Repeat refresh
+  and Store/Engine restart produced zero duplicate Tasks, replies, or self-trigger loops.
+
+The M3 direction and acceptance criteria below remain authoritative across all M3 increments:
 
 Add versioned off, observe, and auto modes for inferred candidates. Observe is the default for
 new proactive configuration. Explicit admitted requests remain available in every mode. First

@@ -57,7 +57,7 @@ export function workNodes(
         : maintenance
           ? maintenance.kind === 'issue'
             ? `GitHub #${maintenance.issue?.number ?? issue}`
-            : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}`
+            : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}${maintenance.ci?.headSha ? ` (${maintenance.ci.headSha.slice(0, 7)})` : ''}`
           : t('flow.sourceWeb'),
       tone: 'neutral',
       href: inputId

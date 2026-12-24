@@ -62,6 +62,16 @@ function fixture(file = ':memory:') {
   let issues: unknown[] = [issue()];
   let runs = [run()];
   let pulls: unknown[] = [];
+  let defaultBranchHeadSha = 'head-1';
+  let jobs: unknown[] = [
+    {
+      id: 1001,
+      name: 'unit-tests',
+      status: 'completed',
+      conclusion: 'failure',
+      html_url: 'https://github.com/test/repo/actions/runs/1/job/1001',
+    },
+  ];
   let unavailable = false;
   const calls: string[][] = [];
   class Remote extends GitHub {
@@ -73,6 +83,8 @@ function fixture(file = ':memory:') {
       let value: unknown;
       if (endpoint.includes('/issues?')) value = issues;
       else if (endpoint === 'repos/test/repo') value = { default_branch: 'main' };
+      else if (endpoint === 'repos/test/repo/branches/main')
+        value = { commit: { sha: defaultBranchHeadSha } };
       else if (endpoint.includes('/actions/workflows?')) {
         value = {
           workflows: [...new Set(runs.map((item) => item.workflow_id))].map((id) => ({ id })),
@@ -83,8 +95,9 @@ function fixture(file = ':memory:') {
         const matches = runs
           .filter((item) => item.workflow_id === workflowId)
           .sort((a, b) => b.id - a.id || b.run_attempt - a.run_attempt);
-        value = { total_count: matches.length, workflow_runs: matches.slice(0, 1) };
-      } else if (endpoint.includes('/pulls?')) value = pulls;
+        value = { total_count: matches.length, workflow_runs: matches.slice(0, 20) };
+      } else if (endpoint.includes('/jobs?')) value = { jobs };
+      else if (endpoint.includes('/pulls?')) value = pulls;
       else throw new Error(`Unexpected read: ${endpoint}`);
       return { stdout: JSON.stringify(value), stderr: '', code: 0 };
     }
@@ -104,6 +117,12 @@ function fixture(file = ':memory:') {
     runs(value: ReturnType<typeof run>[]) {
       runs = value;
     },
+    defaultBranchHead(sha: string) {
+      defaultBranchHeadSha = sha;
+    },
+    jobs(value: unknown[]) {
+      jobs = value;
+    },
     pulls(value: unknown[]) {
       pulls = value;
     },
@@ -118,7 +137,7 @@ test('versioned observe rules retain complete source evidence without work or wr
   try {
     const rule = f.maintenance.save(f.repo.id, settings);
     assert.equal(rule.mode, 'observe');
-    f.maintenance.save(f.repo.id, { ...settings, kind: 'ci', selector: 'Checks', mode: 'auto' });
+    f.maintenance.save(f.repo.id, { ...settings, kind: 'ci', selector: 'Checks', mode: 'observe' });
     await f.maintenance.refresh(f.repo.id);
     await f.maintenance.refresh(f.repo.id);
     const page = f.maintenance.page(f.repo.id);
@@ -126,7 +145,10 @@ test('versioned observe rules retain complete source evidence without work or wr
     assert(page.observations.every((item) => item.wouldAccept));
     assert(page.observations.every((item) => item.execution === 'observation_only'));
     assert.equal(page.automaticExecutionAvailable, true);
-    assert.deepEqual(page.automaticExecutionKinds, ['issue']);
+    assert.deepEqual(page.automaticExecutionKinds, ['issue', 'ci']);
+    const ciObs = page.observations.find((item) => item.candidate.kind === 'ci')!;
+    assert.equal(ciObs.candidate.defaultBranchHeadSha, 'head-1');
+    assert.equal(ciObs.candidate.failedJobs?.[0]?.name, 'unit-tests');
     for (const item of page.observations) {
       assert(!('body' in item.candidate));
       assert(!('evidence' in item.candidate));
@@ -208,6 +230,7 @@ test('source samples age and latest CI; failed reads retain prior records', asyn
     await f.maintenance.refresh(f.repo.id);
     assert.equal(f.maintenance.page(f.repo.id).observations[0].wouldAccept, false);
     f.issues([issue()]);
+    f.defaultBranchHead('head-3');
     f.runs([run(1), { ...run(2), conclusion: 'success' }, run(3, 2)]);
     f.maintenance.save(f.repo.id, { ...settings, kind: 'ci', selector: 'Checks' });
     await f.maintenance.refresh(f.repo.id);

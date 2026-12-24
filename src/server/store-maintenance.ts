@@ -6,6 +6,7 @@ import {
   type MaintenanceRule,
 } from '../shared/maintenance.ts';
 import { hasImportedIssue } from '../shared/task-history.ts';
+import type { Task } from '../shared/types.ts';
 import { Fault, type StoreContext } from './store-core.ts';
 
 export type MaintenanceAuthorityPhase = 'assess' | 'create' | 'continue' | 'external_write';
@@ -64,21 +65,30 @@ export function isHostOwnedIssue(
   });
 }
 
+const FAILING_CI_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'action_required',
+  'startup_failure',
+]);
+const PASSING_CI_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+
 export function isHostMergedCommit(
   ctx: Pick<StoreContext, 'list'>,
   repoId: string,
   headSha: string,
+  excludeTaskId?: string,
 ): boolean {
-  const fromTask = ctx
-    .list('task')
-    .some(
-      (task) =>
-        task.repoId === repoId &&
-        (task.head === headSha ||
-          task.deliveryRevision?.commit === headSha ||
-          task.deliveryRevision?.head === headSha ||
-          task.remoteMerge?.mergeCommit === headSha),
-    );
+  const tasks = ctx.list('task');
+  const fromTask = tasks.some(
+    (task) =>
+      task.repoId === repoId &&
+      task.id !== excludeTaskId &&
+      (task.head === headSha ||
+        task.deliveryRevision?.commit === headSha ||
+        task.deliveryRevision?.head === headSha ||
+        task.remoteMerge?.mergeCommit === headSha),
+  );
   if (fromTask) return true;
   return ctx.list('operation').some((operation) => {
     if (
@@ -87,6 +97,10 @@ export function isHostMergedCommit(
       typeof operation.result !== 'object'
     )
       return false;
+    const mergeTaskId = operation.id.startsWith('merge:') ? operation.id.split(':')[1] : undefined;
+    if (excludeTaskId && mergeTaskId === excludeTaskId) return false;
+    const mergeTask = mergeTaskId ? tasks.find((task) => task.id === mergeTaskId) : undefined;
+    if (mergeTask && mergeTask.repoId !== repoId) return false;
     const result = operation.result as Record<string, unknown>;
     return result.merge_commit_sha === headSha;
   });
@@ -180,7 +194,145 @@ export function validateMaintenanceSourceBinding(
     )
       throw new Fault('维护候选 Issue 身份或发起者证据不一致', 403);
   }
+  if (auth.kind === 'ci') {
+    const ci = auth.ci;
+    const runId = Number(candidate.nativeId);
+    if (
+      !ci ||
+      !Number.isInteger(ci.workflowId) ||
+      !Number.isInteger(ci.runId) ||
+      ci.runId !== runId ||
+      candidate.workflowId !== ci.workflowId ||
+      candidate.title !== ci.workflowName ||
+      candidate.branch !== ci.branch ||
+      candidate.head !== ci.headSha ||
+      (candidate.runAttempt ?? 1) !== ci.runAttempt ||
+      (candidate.conclusion ?? 'failure') !== ci.conclusion ||
+      candidate.url !== ci.url ||
+      candidate.pullRequests.length > 0 ||
+      candidate.selfGenerated
+    )
+      throw new Fault('维护候选 CI 身份或来源证据不一致', 403);
+  }
   return { candidate, observation, rule };
+}
+
+/**
+ * Whether an unfinished CI maintenance Task still actively owns `(repoId, workflowId, branch)`
+ * for cross-commit deduplication. Exact-commit dedup (`candidateKey === candidateKey`) stays
+ * unconditional; cross-commit dedup ignores Tasks already host-held by invalid/stale maintenance
+ * authority while keeping user pauses (`pausedByUser: true`) and active repairs intact.
+ */
+export function isActiveWorkflowCiTask(
+  ctx: StoreContext,
+  task: Task,
+  workflowId: number,
+  branch: string,
+): boolean {
+  if (
+    ['done', 'cancelled'].includes(task.stage) ||
+    task.maintenanceOrigin?.kind !== 'ci' ||
+    task.maintenanceOrigin.ci?.workflowId !== workflowId ||
+    task.maintenanceOrigin.ci?.branch !== branch
+  )
+    return false;
+  if (task.control === 'paused' && !task.pausedByUser) {
+    const code = task.blockedDescriptor?.code;
+    if (code?.startsWith('maintenance_') && code !== 'maintenance_admission_paused') return false;
+    const check = revalidateMaintenanceAuthority(ctx, task.maintenanceOrigin, 'continue', {
+      taskId: task.id,
+    });
+    if (!check.ok && check.code !== 'maintenance_admission_paused') return false;
+  }
+  return true;
+}
+
+/** Default kind-specific freshness check: no-op for Issue; default-branch CI verifies HEAD & latest run. */
+export function validateKindFreshness(
+  ctx: StoreContext,
+  auth: MaintenanceAuthorization,
+  phase: MaintenanceAuthorityPhase,
+  options: { taskId?: string; sourceMessageId?: string } = {},
+): MaintenanceAuthorityCheck | undefined {
+  if (auth.kind !== 'ci' || !auth.ci) return undefined;
+  const ci = auth.ci;
+  if (options.taskId) {
+    const task = ctx.get('task', options.taskId);
+    if (
+      task &&
+      (task.stage === 'done' ||
+        task.prState === 'merged' ||
+        !!task.remoteMerge ||
+        !!task.deliveryRevision ||
+        (task.head !== undefined &&
+          ctx.get('operation', `merge:${task.id}:${task.head}`)?.status === 'done'))
+    ) {
+      // Once the repair PR has merged, post-merge tracking-issue closure & result replies are
+      // still governed by rule/pause checks above, not pre-merge default-branch freshness.
+      return undefined;
+    }
+  }
+  const candidate = ctx.get('maintenanceCandidate', auth.candidateId);
+  if (candidate?.defaultBranchHeadSha && candidate.defaultBranchHeadSha !== ci.headSha)
+    return {
+      ok: false,
+      code: 'maintenance_ci_head_moved',
+      reason: '默认分支已推进到新提交，停止过时的自动修复',
+    };
+  const health = ctx.get('maintenanceHealth', auth.repoId);
+  const workflowState = health?.workflows?.[`${ci.workflowId}:${ci.branch}`];
+  if (workflowState && workflowState.branch === ci.branch) {
+    if (
+      workflowState.latestStatus === 'completed' &&
+      PASSING_CI_CONCLUSIONS.has(workflowState.latestConclusion ?? '')
+    )
+      return {
+        ok: false,
+        code: 'maintenance_ci_superseded',
+        reason: '默认分支工作流已恢复通过，停止过时的自动修复',
+      };
+    const newerRun =
+      workflowState.latestHeadSha !== ci.headSha ||
+      (workflowState.latestRunId !== undefined && workflowState.latestRunId > ci.runId) ||
+      (workflowState.latestRunId === ci.runId &&
+        (workflowState.latestRunAttempt ?? 1) > ci.runAttempt);
+    if (
+      (phase === 'assess' || phase === 'create' || phase === 'external_write') &&
+      newerRun &&
+      (workflowState.latestStatus !== 'completed' ||
+        !FAILING_CI_CONCLUSIONS.has(workflowState.latestConclusion ?? ''))
+    )
+      return {
+        ok: false,
+        code: 'maintenance_ci_superseded',
+        reason:
+          phase === 'external_write'
+            ? '默认分支工作流已有更新运行，暂停合并以核对最新 CI 状态'
+            : '默认分支工作流已有更新运行，暂停旧 CI 评估',
+      };
+  }
+  const tipSha = health?.defaultBranch === ci.branch ? health.defaultBranchHeadSha : undefined;
+  if (tipSha && tipSha !== ci.headSha) {
+    if (phase === 'assess' || phase === 'create')
+      return {
+        ok: false,
+        code: 'maintenance_ci_head_moved',
+        reason: '默认分支已推进到新提交，旧 CI 失败已过时',
+      };
+    const stillFailingAtTip =
+      workflowState !== undefined &&
+      workflowState.branch === ci.branch &&
+      workflowState.latestHeadSha === tipSha &&
+      workflowState.latestStatus === 'completed' &&
+      FAILING_CI_CONCLUSIONS.has(workflowState.latestConclusion ?? '');
+    if (!stillFailingAtTip)
+      return {
+        ok: false,
+        code: 'maintenance_ci_head_moved',
+        reason: '默认分支已推进到新提交，停止过时的自动修复',
+      };
+  }
+  return undefined;
 }
 
 export function revalidateMaintenanceAuthority(
@@ -226,6 +378,12 @@ export function revalidateMaintenanceAuthority(
       ok: false,
       code: 'maintenance_self_generated',
       reason: '宿主已创建的 Issue 不允许自动维护',
+    };
+  if (auth.kind === 'ci' && auth.ci && isHostMergedCommit(ctx, auth.repoId, auth.ci.headSha, options.taskId))
+    return {
+      ok: false,
+      code: 'maintenance_self_generated',
+      reason: '宿主合并提交触发的 CI 不允许自动循环修复',
     };
   const latest = latestMaintenanceRule(ctx, auth.repoId, auth.ruleId);
   if (!latest)
@@ -279,10 +437,7 @@ export function revalidateMaintenanceAuthority(
       if (
         auth.kind === 'ci' &&
         auth.ci &&
-        !['done', 'cancelled'].includes(task.stage) &&
-        task.maintenanceOrigin?.kind === 'ci' &&
-        task.maintenanceOrigin.ci?.workflowId === auth.ci.workflowId &&
-        task.maintenanceOrigin.ci?.branch === auth.ci.branch
+        isActiveWorkflowCiTask(ctx, task, auth.ci.workflowId, auth.ci.branch)
       )
         return true;
       return false;
@@ -299,13 +454,26 @@ export function revalidateMaintenanceAuthority(
         code: 'maintenance_explicit_intake_owns',
         reason: '该 Issue 已由显式接收入口接管',
       };
-    const competingObservation = ctx.list('maintenanceObservation').find(
-      (item) =>
-        item.id !== auth.observationId &&
-        item.repoId === auth.repoId &&
-        ['queued', 'assessing', 'accepted', 'awaiting_decision'].includes(item.execution) &&
-        observationCandidateKey(ctx, item) === auth.candidateKey,
-    );
+    const competingObservation = ctx.list('maintenanceObservation').find((item) => {
+      if (
+        item.id === auth.observationId ||
+        item.repoId !== auth.repoId ||
+        !['queued', 'assessing', 'accepted', 'awaiting_decision'].includes(item.execution)
+      )
+        return false;
+      if (observationCandidateKey(ctx, item) === auth.candidateKey) return true;
+      if (auth.kind === 'ci' && auth.ci) {
+        const other = ctx.get('maintenanceCandidate', item.candidateId);
+        if (
+          other?.kind === 'ci' &&
+          other.workflowId === auth.ci.workflowId &&
+          other.branch === auth.ci.branch &&
+          item.execution !== 'accepted'
+        )
+          return true;
+      }
+      return false;
+    });
     if (competingObservation)
       return {
         ok: false,
@@ -334,7 +502,7 @@ export function revalidateMaintenanceAuthority(
         reason: '维护规则允许范围已变化，停止沿旧授权继续',
         staleRule: true,
       };
-    if (auth.kind === 'issue' && !candidate.selectorValues.includes(latest.selector))
+    if (!candidate.selectorValues.includes(latest.selector))
       return {
         ok: false,
         code: 'maintenance_rule_selector_changed',
@@ -342,7 +510,12 @@ export function revalidateMaintenanceAuthority(
         staleRule: true,
       };
   }
-  const freshness = options.validateKindFreshness?.(ctx, auth, phase, options);
+  const freshness = (options.validateKindFreshness ?? validateKindFreshness)(
+    ctx,
+    auth,
+    phase,
+    options,
+  );
   if (freshness) return freshness;
   return { ok: true, rule: latest };
 }

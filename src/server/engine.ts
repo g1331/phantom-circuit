@@ -231,6 +231,7 @@ export class Engine {
       github,
       (message) => this.chat(message),
       (rule) => this.onMaintenanceRuleUpdated(rule),
+      (stale) => this.onMaintenanceStaleWork(stale),
     );
     this.injectedFactory = createAgent;
     this.stallMs = options.stallMs ?? 20 * 60_000;
@@ -262,6 +263,16 @@ export class Engine {
         )
           this.active.get(run.id)?.abort.abort();
       }
+    }
+  }
+  private onMaintenanceStaleWork(stale: { messageIds: string[]; taskIds: string[] }) {
+    const messages = new Set(stale.messageIds);
+    const tasks = new Set(stale.taskIds);
+    for (const run of this.store.activeRuns()) {
+      if (run.role === 'pm' && run.sourceMessageId && messages.has(run.sourceMessageId))
+        this.active.get(run.id)?.abort.abort();
+      if (run.taskId && run.role !== 'pm' && tasks.has(run.taskId))
+        this.active.get(run.id)?.abort.abort();
     }
   }
   /**
@@ -1888,13 +1899,14 @@ export class Engine {
                     (e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_')) ||
                     (maintenanceCheck !== undefined && !maintenanceCheck.ok);
                   if (maintenanceHold) {
+                    const code =
+                      e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
+                        ? e.descriptor.code
+                        : maintenanceCheck && !maintenanceCheck.ok
+                          ? maintenanceCheck.code
+                          : 'maintenance_authority_invalid';
+                    if (code === 'maintenance_admission_paused') return;
                     if (current.control === 'active') {
-                      const code =
-                        e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
-                          ? e.descriptor.code
-                          : maintenanceCheck && !maintenanceCheck.ok
-                            ? maintenanceCheck.code
-                            : 'maintenance_authority_invalid';
                       const detail =
                         e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
                           ? e.message
@@ -1931,8 +1943,28 @@ export class Engine {
                 const maintenanceHold =
                   e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
                 const current = this.store.task(task.id);
+                if (maintenanceHold) {
+                  if (
+                    e.descriptor?.code !== 'maintenance_admission_paused' &&
+                    !current.pausedByUser &&
+                    current.control === 'active'
+                  ) {
+                    this.store.updateTaskControl(
+                      current.id,
+                      {
+                        control: 'paused',
+                        pausedByUser: false,
+                        blocked: e.message,
+                        blockedDescriptor: e.descriptor,
+                      },
+                      'pause',
+                      { source: 'host', reason: 'maintenance_authority_invalid' },
+                    );
+                  }
+                  return;
+                }
                 if (!current.pausedByUser) this.block(task.id, this.pauseReason(e));
-                if (!maintenanceHold) await this.incidentForTask(task, e, 'finalize');
+                await this.incidentForTask(task, e, 'finalize');
               })
               .finally(() => this.mergeBusy.delete(task.repoId)),
           );

@@ -48,7 +48,7 @@ export function MaintenancePanel({ repoId }: { repoId: string }) {
     setPage(result);
     setAdding(false);
   }
-  const automaticKinds = page?.automaticExecutionKinds ?? ['issue'];
+  const automaticKinds = page?.automaticExecutionKinds ?? ['issue', 'ci'];
   return (
     <section className="maintenance-panel" aria-label={t('maintenance.title')}>
       <header className="maintenance-heading">
@@ -101,7 +101,7 @@ export function MaintenancePanel({ repoId }: { repoId: string }) {
       {page?.health && (
         <p className={page.health.status === 'unavailable' ? 'error-inline' : ''}>
           {when(page.health.checkedAt)} ·{' '}
-          {page.health.reason ? host(page.health.reason) : t('flow.connected')}
+          {page.health.reason ? host(page.health.reason) : t('maintenance.healthHealthy')}
         </p>
       )}
       {page?.observations.length === 0 && <p>{t('maintenance.noRecords')}</p>}
