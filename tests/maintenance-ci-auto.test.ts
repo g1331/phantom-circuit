@@ -1409,3 +1409,462 @@ test(
     }
   },
 );
+
+test(
+  'host-held obsolete or downgraded CI tasks never deadlock subsequent failing commits while preserving user pauses',
+  { timeout: 60_000 },
+  async () => {
+    const base = await devFixture('phantom-m3-ci-no-deadlock-');
+    base.store.control(base.task.id, 'cancel');
+    const shaA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const shaB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const shaC = 'cccccccccccccccccccccccccccccccccccccccc';
+    const shaD = 'dddddddddddddddddddddddddddddddddddddddd';
+    const shaE = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+    let defaultBranchHead = shaA;
+    let workflowRuns: ReturnType<typeof ciRunPayload>[] = [
+      ciRunPayload({ id: 1001, workflow_id: 51, name: 'Checks', head_sha: shaA }),
+    ];
+
+    class SequenceGH extends GitHub {
+      override async gh(args: string[]): Promise<GhResult> {
+        const endpoint = args[1];
+        if (endpoint === 'repos/fixture/source')
+          return { stdout: JSON.stringify({ default_branch: 'main' }), stderr: '', code: 0 };
+        if (endpoint === 'repos/fixture/source/branches/main')
+          return { stdout: JSON.stringify({ commit: { sha: defaultBranchHead } }), stderr: '', code: 0 };
+        if (endpoint.startsWith('repos/fixture/source/actions/workflows?'))
+          return { stdout: JSON.stringify({ workflows: [{ id: 51 }] }), stderr: '', code: 0 };
+        if (endpoint.includes('/actions/workflows/51/runs?')) {
+          assert.match(endpoint, /per_page=20/);
+          return {
+            stdout: JSON.stringify({ total_count: workflowRuns.length, workflow_runs: workflowRuns }),
+            stderr: '',
+            code: 0,
+          };
+        }
+        if (endpoint.includes('/jobs?'))
+          return { stdout: JSON.stringify(failedJobsPayload(1001)), stderr: '', code: 0 };
+        if (endpoint.includes('/pulls?')) return { stdout: '[]', stderr: '', code: 0 };
+        return { stdout: '{}', stderr: '', code: 0 };
+      }
+    }
+
+    let createdCount = 0;
+    class CreatePerCommitModel extends Codex {
+      options?: Parameters<Codex['thread']>[0];
+      override async start() {}
+      override async stop() {}
+      override async thread(options: Parameters<Codex['thread']>[0]) {
+        this.options = options;
+        return 'pm-seq';
+      }
+      override async turn(_t: string, prompt: string) {
+        const shaMatch = prompt.match(/"headSha":"([a-f0-9]+)"/);
+        const short = shaMatch?.[1]?.slice(0, 7) ?? String(++createdCount);
+        await this.options!.toolHandler!('create_task', {
+          repoId: base.repo.id,
+          title: `CI repair ${short}`,
+          spec: `Fix failure at ${short}`,
+          acceptance: ['Checks pass'],
+          dependencies: [],
+          kind: 'backend',
+          complexity: 'normal',
+          priority: 0,
+        });
+        return 'Created.';
+      }
+    }
+
+    const engine = new Engine(
+      base.store,
+      new SequenceGH(base.store),
+      new Workspaces(join(base.root, 'ws'), base.store),
+      base.root,
+      () => new CreatePerCommitModel(),
+    );
+
+    try {
+      const rule = engine.maintenance.save(base.repo.id, {
+        expectedVersion: 0,
+        name: 'No-deadlock CI rule',
+        mode: 'auto',
+        kind: 'ci',
+        selector: 'Checks',
+        minimumAgeMinutes: 0,
+        scope: 'Fix failing Checks',
+      });
+
+      // 1. Commit A breaks Checks -> ciTask1 created.
+      await engine.maintenance.refresh(base.repo.id);
+      await engine.maintenance.pump(false);
+      const taskA = base.store.list('task').find((t) => t.maintenanceOrigin?.ci?.headSha === shaA)!;
+      assert.ok(taskA);
+
+      // 2. Commit B fixes Checks (green) -> host pauses taskA with maintenance_ci_superseded.
+      defaultBranchHead = shaB;
+      workflowRuns = [
+        ciRunPayload({
+          id: 1002,
+          workflow_id: 51,
+          name: 'Checks',
+          head_sha: shaB,
+          conclusion: 'success',
+        }),
+      ];
+      await engine.maintenance.refresh(base.repo.id);
+      assert.equal(base.store.task(taskA.id).control, 'paused');
+      assert.equal(base.store.task(taskA.id).pausedByUser, false);
+      assert.equal(base.store.task(taskA.id).blockedDescriptor?.code, 'maintenance_ci_superseded');
+
+      // 3. Commit C breaks Checks again -> MUST NOT deadlock on superseded taskA!
+      defaultBranchHead = shaC;
+      workflowRuns = [ciRunPayload({ id: 1003, workflow_id: 51, name: 'Checks', head_sha: shaC })];
+      await engine.maintenance.refresh(base.repo.id);
+      await engine.maintenance.pump(false);
+      const taskC = base.store.list('task').find((t) => t.maintenanceOrigin?.ci?.headSha === shaC)!;
+      assert.ok(taskC, 'new failing commit after superseded task must create a new CI repair');
+
+      // Exact-commit dedup for commit A remains unconditional even while taskA is host-paused.
+      defaultBranchHead = shaA;
+      workflowRuns = [ciRunPayload({ id: 1004, workflow_id: 51, name: 'Checks', head_sha: shaA })];
+      await engine.maintenance.refresh(base.repo.id);
+      await engine.maintenance.pump(false);
+      assert.equal(
+        base.store.list('task').filter((t) => t.maintenanceOrigin?.ci?.headSha === shaA).length,
+        1,
+        'exact-commit dedup must stay unconditional',
+      );
+
+      // 4. Rule downgraded auto -> off (host-pausing taskC), then re-enabled auto -> commit D MUST NOT deadlock!
+      engine.maintenance.save(
+        base.repo.id,
+        {
+          expectedVersion: 1,
+          name: 'No-deadlock CI rule',
+          mode: 'off',
+          kind: 'ci',
+          selector: 'Checks',
+          minimumAgeMinutes: 0,
+          scope: 'Fix failing Checks',
+        },
+        rule.ruleId,
+      );
+      assert.equal(base.store.task(taskC.id).control, 'paused');
+      assert.equal(base.store.task(taskC.id).blockedDescriptor?.code, 'maintenance_rule_downgraded');
+
+      engine.maintenance.save(
+        base.repo.id,
+        {
+          expectedVersion: 2,
+          name: 'No-deadlock CI rule',
+          mode: 'auto',
+          kind: 'ci',
+          selector: 'Checks',
+          minimumAgeMinutes: 0,
+          scope: 'Fix failing Checks',
+        },
+        rule.ruleId,
+      );
+      defaultBranchHead = shaD;
+      workflowRuns = [ciRunPayload({ id: 1005, workflow_id: 51, name: 'Checks', head_sha: shaD })];
+      await engine.maintenance.refresh(base.repo.id);
+      await engine.maintenance.pump(false);
+      const taskD = base.store.list('task').find((t) => t.maintenanceOrigin?.ci?.headSha === shaD)!;
+      assert.ok(taskD, 're-enabled rule must not stay deadlocked on old downgraded task');
+
+      // 5. User explicitly pauses taskD (pausedByUser: true) -> commit E MUST respect user pause guard!
+      base.store.control(taskD.id, 'pause', { source: 'user', reason: 'task_pause' });
+      defaultBranchHead = shaE;
+      workflowRuns = [ciRunPayload({ id: 1006, workflow_id: 51, name: 'Checks', head_sha: shaE })];
+      await engine.maintenance.refresh(base.repo.id);
+      await engine.maintenance.pump(false);
+      assert.equal(
+        base.store.list('task').find((t) => t.maintenanceOrigin?.ci?.headSha === shaE),
+        undefined,
+        'user-paused CI repair must keep guarding the workflow',
+      );
+      const obsE = engine.maintenance
+        .page(base.repo.id)
+        .observations.find((o) => o.candidate.head === shaE)!;
+      assert.equal(obsE.wouldAccept, false);
+      assert.ok(obsE.taskIds.includes(taskD.id));
+    } finally {
+      await engine.stop();
+      base.store.close();
+      await rm(base.root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'fork PR runs cannot blind default-branch discovery or freshness; pre-merge holds in_progress/cancelled re-runs; dev preserves maintenance descriptors',
+  { timeout: 60_000 },
+  async () => {
+    const base = await devFixture('phantom-m3-ci-fork-freshness-');
+    base.store.control(base.task.id, 'cancel');
+    const forkPrRun = ciRunPayload({
+      id: 2099,
+      workflow_id: 61,
+      name: 'Checks',
+      head_sha: NEWER_SHA,
+      head_branch: 'main',
+      event: 'pull_request',
+      head_repository: { full_name: 'external-fork/source' },
+    });
+    const genuineFailRun = ciRunPayload({
+      id: 2001,
+      workflow_id: 61,
+      name: 'Checks',
+      head_sha: BROKEN_SHA,
+      head_branch: 'main',
+      event: 'push',
+    });
+    let workflowRuns: ReturnType<typeof ciRunPayload>[] = [forkPrRun, genuineFailRun];
+
+    class ForkPageGH extends GitHub {
+      override async gh(args: string[]): Promise<GhResult> {
+        const endpoint = args[1];
+        if (endpoint === 'repos/fixture/source')
+          return { stdout: JSON.stringify({ default_branch: 'main' }), stderr: '', code: 0 };
+        if (endpoint === 'repos/fixture/source/branches/main')
+          return { stdout: JSON.stringify({ commit: { sha: BROKEN_SHA } }), stderr: '', code: 0 };
+        if (endpoint.startsWith('repos/fixture/source/actions/workflows?'))
+          return { stdout: JSON.stringify({ workflows: [{ id: 61 }] }), stderr: '', code: 0 };
+        if (endpoint.includes('/actions/workflows/61/runs?'))
+          return {
+            stdout: JSON.stringify({ total_count: workflowRuns.length, workflow_runs: workflowRuns }),
+            stderr: '',
+            code: 0,
+          };
+        if (endpoint.includes('/jobs?'))
+          return { stdout: JSON.stringify(failedJobsPayload(2001)), stderr: '', code: 0 };
+        if (endpoint.includes('/pulls?')) return { stdout: '[]', stderr: '', code: 0 };
+        return { stdout: '{}', stderr: '', code: 0 };
+      }
+      override async publishIssue() {}
+      override async publishPR(task: Task): Promise<never> {
+        // Trigger real maintenance authority Fault during develop() to verify descriptor & admissionPaused handling.
+        base.store.assertMaintenanceAuthority(task.maintenanceOrigin!, 'external_write', {
+          taskId: task.id,
+        });
+        throw new Error('unexpected');
+      }
+    }
+
+    const engine = new Engine(
+      base.store,
+      new ForkPageGH(base.store),
+      new Workspaces(join(base.root, 'ws'), base.store),
+      base.root,
+    );
+
+    try {
+      const rule = engine.maintenance.save(base.repo.id, {
+        expectedVersion: 0,
+        name: 'Fork-safe CI rule',
+        mode: 'auto',
+        kind: 'ci',
+        selector: 'Checks',
+        minimumAgeMinutes: 0,
+        scope: 'Fix Checks',
+      });
+
+      // 1. [forkPrRun, genuineFailRun]: fork PR at index 0 must NOT blind genuineFailRun underneath!
+      await engine.maintenance.refresh(base.repo.id);
+      const obs = engine.maintenance.page(base.repo.id).observations[0];
+      assert.ok(obs, 'genuine default-branch failure underneath fork PR must be discovered');
+      assert.equal(obs.candidate.nativeId, '2001');
+      assert.equal(obs.execution, 'queued');
+
+      const msg = engine.maintenance.dispatchMessage(obs.id)!;
+      base.store.updateMessage(msg.id, { status: 'completed', draftStatus: 'completed' });
+      const task = base.store.createTask({
+        projectId: base.project.id,
+        repoId: base.repo.id,
+        sourceMessageId: msg.id,
+        title: 'Fork-safe CI repair',
+        spec: 'Fix',
+        acceptance: ['Fixed'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+      });
+
+      // 2. [forkPrRun, genuineGreenRun] during refreshCiFreshness MUST find the genuine green run!
+      workflowRuns = [
+        forkPrRun,
+        ciRunPayload({
+          id: 2002,
+          workflow_id: 61,
+          name: 'Checks',
+          head_sha: BROKEN_SHA,
+          conclusion: 'success',
+        }),
+      ];
+      await engine.maintenance.refreshCiFreshness(base.store.task(task.id));
+      const greenCheck = base.store.revalidateMaintenanceAuthority(
+        base.store.task(task.id).maintenanceOrigin!,
+        'external_write',
+        { taskId: task.id },
+      );
+      assert.equal(greenCheck.ok, false);
+      assert.equal(greenCheck.code, 'maintenance_ci_superseded');
+
+      // 3. [forkPrRun] alone (no genuine run on page) during refreshCiFreshness MUST fail closed!
+      workflowRuns = [forkPrRun];
+      await assert.rejects(
+        () => engine.maintenance.refreshCiFreshness(base.store.task(task.id)),
+        /未找到真实默认分支记录/,
+      );
+
+      // 4. total_count === 0 clears stale workflow snapshot from maintenanceHealth.
+      workflowRuns = [];
+      await engine.maintenance.refreshCiFreshness(base.store.task(task.id));
+      assert.equal(base.store.get('maintenanceHealth', base.repo.id)?.workflows?.['61:main'], undefined);
+
+      // 5. Minor #5: pre-merge external_write MUST hold on newer in_progress or cancelled re-runs
+      // on the same headSha, while still allowing a newer failed re-run!
+      for (const rerun of [
+        { status: 'in_progress', conclusion: null, expectedOk: false },
+        { status: 'completed', conclusion: 'cancelled', expectedOk: false },
+        { status: 'completed', conclusion: 'failure', expectedOk: true },
+      ] as const) {
+        workflowRuns = [
+          ciRunPayload({
+            id: 2001,
+            run_attempt: 2,
+            workflow_id: 61,
+            name: 'Checks',
+            head_sha: BROKEN_SHA,
+            status: rerun.status,
+            conclusion: rerun.conclusion,
+          }),
+        ];
+        await engine.maintenance.refreshCiFreshness(base.store.task(task.id));
+        const res = base.store.revalidateMaintenanceAuthority(
+          base.store.task(task.id).maintenanceOrigin!,
+          'external_write',
+          { taskId: task.id },
+        );
+        assert.equal(res.ok, rerun.expectedOk, `re-run ${rerun.status}/${rerun.conclusion}`);
+        if (!res.ok) assert.equal(res.code, 'maintenance_ci_superseded');
+      }
+
+      // 6. Major #3: exercise real develop() path when publishPR hits maintenance_admission_paused
+      //    vs maintenance_rule_downgraded (structured descriptor preserved, zero Incidents, no stranding).
+      base.store.patchRepo(base.repo.id, {
+        commands: {
+          install: '',
+          build: '',
+          test: "node -e \"require('node:assert/strict').equal(require('./index.cjs'),2)\"",
+          start: '',
+          port: 3000,
+        },
+      });
+      let prBehavior: 'admission_paused' | 'rule_downgraded' = 'admission_paused';
+      let devFinished = false;
+      class DevHoldGH extends ForkPageGH {
+        override async publishPR(liveTask: Task): Promise<never> {
+          if (prBehavior === 'admission_paused') {
+            base.store.put('project', base.project.id, {
+              ...base.store.project(base.project.id),
+              admissionPaused: true,
+            });
+          } else {
+            engine2.maintenance.save(
+              base.repo.id,
+              {
+                expectedVersion: 1,
+                name: 'Fork-safe CI rule',
+                mode: 'observe',
+                kind: 'ci',
+                selector: 'Checks',
+                minimumAgeMinutes: 0,
+                scope: 'Fix Checks',
+              },
+              rule.ruleId,
+            );
+          }
+          devFinished = true;
+          base.store.assertMaintenanceAuthority(liveTask.maintenanceOrigin!, 'external_write', {
+            taskId: liveTask.id,
+          });
+          throw new Error('expected maintenance authority fault');
+        }
+      }
+      class EditOnlyModel extends Codex {
+        options?: Parameters<Codex['thread']>[0];
+        override async start() {}
+        override async stop() {}
+        override async thread(options: Parameters<Codex['thread']>[0]) {
+          this.options = options;
+          return 'dev-hold';
+        }
+        override async turn() {
+          await writeFile(join(this.options!.cwd, 'index.cjs'), 'module.exports = 2;\n');
+          return 'Edited index.cjs.';
+        }
+      }
+      const engine2 = new Engine(
+        base.store,
+        new DevHoldGH(base.store),
+        new Workspaces(join(base.root, 'ws'), base.store),
+        base.root,
+        () => new EditOnlyModel(),
+      );
+      try {
+        // Restore failing run at BROKEN_SHA so claimNext claims `task`.
+        workflowRuns = [genuineFailRun];
+        await engine2.maintenance.refreshCiFreshness(base.store.task(task.id));
+        await engine2.start();
+        await engine2.tick();
+        await until(
+          () => devFinished && !base.store.activeRuns().some((r) => r.taskId === task.id),
+          'develop() hit maintenance_admission_paused cleanly',
+        );
+        // Must NOT strand the Task with a host pause or task_blocked descriptor on admissionPaused!
+        assert.equal(base.store.task(task.id).control, 'active');
+        assert.equal(base.store.task(task.id).blocked, undefined);
+        assert.equal(
+          base.store.list('incident').filter((i) => i.taskId === task.id).length,
+          0,
+          'admission pause in develop() must not create an Incident',
+        );
+
+        // Now resume admission, re-run develop(), and downgrade rule during publishPR!
+        base.store.put('project', base.project.id, {
+          ...base.store.project(base.project.id),
+          admissionPaused: false,
+        });
+        devFinished = false;
+        prBehavior = 'rule_downgraded';
+        await engine2.tick();
+        await until(
+          () => devFinished && !base.store.activeRuns().some((r) => r.taskId === task.id),
+          'develop() hit maintenance_rule_downgraded cleanly',
+        );
+        const downgraded = base.store.task(task.id);
+        assert.equal(downgraded.control, 'paused');
+        assert.equal(downgraded.pausedByUser, false);
+        assert.equal(
+          downgraded.blockedDescriptor?.code,
+          'maintenance_rule_downgraded',
+          'develop() must preserve structured maintenance_* descriptor instead of task_blocked',
+        );
+        assert.equal(
+          base.store.list('incident').filter((i) => i.taskId === task.id).length,
+          0,
+          'rule downgrade in develop() must not create an Incident',
+        );
+      } finally {
+        await engine2.stop();
+      }
+    } finally {
+      await engine.stop();
+      base.store.close();
+      await rm(base.root, { recursive: true, force: true });
+    }
+  },
+);

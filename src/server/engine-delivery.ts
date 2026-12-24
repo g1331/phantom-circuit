@@ -262,7 +262,13 @@ export async function completed(host: EngineHost, task: Task) {
     );
     if (!check.ok) {
       if (check.code === 'maintenance_admission_paused') return;
-      host.block(task.id, check.reason);
+      if (!latest.pausedByUser && latest.control === 'active')
+        host.block(
+          task.id,
+          check.reason,
+          { source: 'host', reason: 'maintenance_authority_invalid' },
+          { code: check.code, detail: check.reason },
+        );
       return;
     }
   }

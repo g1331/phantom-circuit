@@ -176,12 +176,14 @@ export function launchReview(
       taskId: latest.id,
     });
     if (!auth.ok) {
-      host.block(
-        task.id,
-        auth.reason,
-        { source: 'host', reason: auth.code },
-        { code: auth.code, params: {}, detail: auth.reason },
-      );
+      if (auth.code === 'maintenance_admission_paused') return;
+      if (!latest.pausedByUser && latest.control === 'active')
+        host.block(
+          task.id,
+          auth.reason,
+          { source: 'host', reason: auth.code },
+          { code: auth.code, params: {}, detail: auth.reason },
+        );
       return;
     }
   }
@@ -237,8 +239,22 @@ export function launchReview(
   } catch (error) {
     const maintenanceHold =
       error instanceof Fault && !!error.descriptor?.code?.startsWith('maintenance_');
+    if (maintenanceHold) {
+      if (error.descriptor?.code !== 'maintenance_admission_paused') {
+        const live = host.store.task(task.id);
+        if (!live.pausedByUser && live.control === 'active')
+          host.block(
+            task.id,
+            error.message,
+            { source: 'host', reason: 'maintenance_authority_invalid' },
+            error.descriptor,
+          );
+      }
+      host.mergeBusy.delete(marker);
+      return;
+    }
     if (!host.store.task(task.id).pausedByUser) host.block(task.id, host.pauseReason(error));
-    if (!maintenanceHold) void host.track(host.incidentForTask(task, error, `review:${axis}`));
+    void host.track(host.incidentForTask(task, error, `review:${axis}`));
     host.mergeBusy.delete(marker);
     return;
   }
@@ -274,13 +290,14 @@ export async function handleReviewFailure(
     (maintenanceCheck !== undefined && !maintenanceCheck.ok);
   if (current.pausedByUser) return;
   if (maintenanceHold) {
+    const code =
+      error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
+        ? error.descriptor.code
+        : maintenanceCheck && !maintenanceCheck.ok
+          ? maintenanceCheck.code
+          : 'maintenance_authority_invalid';
+    if (code === 'maintenance_admission_paused') return;
     if (current.control === 'active') {
-      const code =
-        error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
-          ? error.descriptor.code
-          : maintenanceCheck && !maintenanceCheck.ok
-            ? maintenanceCheck.code
-            : 'maintenance_authority_invalid';
       const detail =
         error instanceof Fault && error.descriptor?.code?.startsWith('maintenance_')
           ? error.message

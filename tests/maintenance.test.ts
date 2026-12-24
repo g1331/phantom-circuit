@@ -95,7 +95,7 @@ function fixture(file = ':memory:') {
         const matches = runs
           .filter((item) => item.workflow_id === workflowId)
           .sort((a, b) => b.id - a.id || b.run_attempt - a.run_attempt);
-        value = { total_count: matches.length, workflow_runs: matches.slice(0, 1) };
+        value = { total_count: matches.length, workflow_runs: matches.slice(0, 20) };
       } else if (endpoint.includes('/jobs?')) value = { jobs };
       else if (endpoint.includes('/pulls?')) value = pulls;
       else throw new Error(`Unexpected read: ${endpoint}`);

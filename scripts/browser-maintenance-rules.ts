@@ -328,9 +328,43 @@ export async function checkMaintenanceRules(
         },
       };
 
+      const autoCiDevelopingCandidate: MaintenanceCandidate = {
+        id: `candidate-auto-ci-dev-${width}`,
+        repoId: autoRepo.id,
+        projectId: autoProject.id,
+        kind: 'ci',
+        nativeId: '603',
+        candidateKey: `${autoRepo.id}:ci:21:main:abc1234567890`,
+        revision: 'auto-ci-dev-fixed',
+        title: 'Build',
+        body: 'Workflow: Build (#21)\nBranch: main\nCommit: abc1234567890\nRun: #603 (attempt 1) — failure',
+        url: `https://github.com/${autoRepo.github}/actions/runs/603`,
+        sourceAt: observedAt,
+        observedAt,
+        selectorValues: ['Build'],
+        ageMinutes: 20,
+        branch: 'main',
+        head: 'abc1234567890',
+        defaultBranchHeadSha: 'abc1234567890',
+        workflowId: 21,
+        runAttempt: 1,
+        conclusion: 'failure',
+        pullRequests: [],
+        selfGenerated: false,
+        actor: { id: 7, login: 'human', kind: 'user' },
+        evidence: {
+          defaultBranch: 'main',
+          defaultBranchHeadSha: 'abc1234567890',
+          run: { id: 603, workflow_id: 21, head_branch: 'main', conclusion: 'failure' },
+          failedJobs: [],
+        },
+      };
+
       engine.github.readMaintenanceCandidates = async (_repo, kinds) => [
         ...(kinds.has('issue') ? [autoIssueCandidate] : []),
-        ...(kinds.has('ci') ? [autoCiTrackingCandidate, autoCiNoIssueCandidate] : []),
+        ...(kinds.has('ci')
+          ? [autoCiTrackingCandidate, autoCiNoIssueCandidate, autoCiDevelopingCandidate]
+          : []),
       ];
       let replySeq = 9000;
       engine.github.deliverMaintenanceReply = async (reply, assertAllowed) => {
@@ -371,6 +405,15 @@ export async function checkMaintenanceRules(
         minimumAgeMinutes: 0,
         scope: 'Repair lint formatting issues',
       });
+      const autoBuildRule = engine.maintenance.save(autoRepo.id, {
+        expectedVersion: 0,
+        name: 'Build CI auto',
+        mode: 'auto',
+        kind: 'ci',
+        selector: 'Build',
+        minimumAgeMinutes: 0,
+        scope: 'Repair build failure',
+      });
       await engine.maintenance.refresh(autoRepo.id);
       const allObs = engine.maintenance.page(autoRepo.id).observations;
       const issueObs = allObs.find((o) => o.candidate.issue === 201)!;
@@ -380,9 +423,13 @@ export async function checkMaintenanceRules(
       const ciNoIssueObs = allObs.find(
         (o) => o.candidate.title === 'Lint' && o.ruleId === autoLintRule.ruleId,
       )!;
+      const ciDevObs = allObs.find(
+        (o) => o.candidate.title === 'Build' && o.ruleId === autoBuildRule.ruleId,
+      )!;
       assert.equal(issueObs.execution, 'queued');
       assert.equal(ciTrackObs.execution, 'queued');
       assert.equal(ciNoIssueObs.execution, 'queued');
+      assert.equal(ciDevObs.execution, 'queued');
 
       // 1) Issue auto delivered + original-Issue reply
       const issueMsg = engine.maintenance.dispatchMessage(issueObs.id)!;
@@ -488,6 +535,26 @@ export async function checkMaintenanceRules(
         engine.maintenance.detail(autoRepo.id, ciNoIssueObs.id).replies[0].id,
       );
 
+      // 4) CI auto tracking-Issue still in developing (before PR exists) to verify separator formatting.
+      const ciDevMsg = engine.maintenance.dispatchMessage(ciDevObs.id)!;
+      const ciDevTask = store.createTask({
+        projectId: autoProject.id,
+        repoId: autoRepo.id,
+        sourceMessageId: ciDevMsg.id,
+        title: 'Auto fix default-branch Build',
+        spec: 'Fix build failure on main.',
+        acceptance: ['build passes'],
+        dependencies: [],
+        kind: 'backend',
+        complexity: 'normal',
+        priority: 0,
+      });
+      store.updateTask(ciDevTask.id, {
+        stage: 'developing',
+        issue: 302,
+        issueUrl: `https://github.com/${autoRepo.github}/issues/302`,
+      });
+
       // Verify zh-CN populated state for both Issue & CI rules/observations/replies.
       await page.goto(`${origin}/?maintenance-auto=${width}#/p/${autoProject.id}/sources`);
       await choosePreference(page, 'language', 'zh-CN');
@@ -501,6 +568,7 @@ export async function checkMaintenanceRules(
       const issueObsRow = autoPanel.locator(`[data-observation-id="${issueObs.id}"]`);
       const ciTrackObsRow = autoPanel.locator(`[data-observation-id="${ciTrackObs.id}"]`);
       const ciNoIssueObsRow = autoPanel.locator(`[data-observation-id="${ciNoIssueObs.id}"]`);
+      const ciDevObsRow = autoPanel.locator(`[data-observation-id="${ciDevObs.id}"]`);
 
       await issueObsRow.locator('summary').click();
       await issueObsRow.getByRole('heading', { name: '原 Issue 回复', exact: true }).waitFor();
@@ -531,6 +599,10 @@ export async function checkMaintenanceRules(
       assert.match(ciNoIssueZhText, /交付 PR #92/);
       assert.match(ciNoIssueZhText, /回复已送达/);
 
+      await ciDevObsRow.locator('summary').click();
+      await ciDevObsRow.getByRole('heading', { name: '关联工作', exact: true }).waitFor();
+      assert.match(await ciDevObsRow.innerText(), /跟踪 Issue #302\s+·\s+开发中/);
+
       assert(
         await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
       );
@@ -557,6 +629,7 @@ export async function checkMaintenanceRules(
       assert.match(autoPanelEnText, /Original Issue #201/);
       assert.match(autoPanelEnText, /Delivery result reply/);
       assert.match(autoPanelEnText, /Tracking Issue #301/);
+      assert.match(autoPanelEnText, /Tracking Issue #302\s+·\s+Developing/);
       assert.match(autoPanelEnText, /PR delivery \(no Issue\)/);
       assert.match(autoPanelEnText, /Delivery PR #92/);
       assert.match(autoPanelEnText, /Engineering complete/);

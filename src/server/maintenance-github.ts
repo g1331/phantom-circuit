@@ -23,6 +23,7 @@ export interface MaintenanceCiSnapshot {
 export interface MaintenanceCiFreshnessResult {
   defaultBranch: string;
   defaultBranchHeadSha: string;
+  totalCount: number;
   workflow?: MaintenanceWorkflowSnapshot;
   checkedAt: string;
 }
@@ -205,22 +206,26 @@ export async function readMaintenanceCandidates(
     );
     const workflowSnapshots: Record<string, MaintenanceWorkflowSnapshot> = {};
     for (const workflow of workflows) {
-      // Read the newest run, including success/pending, instead of paging years of CI history.
+      // Read a bounded single page so fork PR runs targeting the default branch name
+      // cannot blind the newest genuine default-branch run underneath them.
       const response = z
         .object({ total_count: z.number().int().nonnegative(), workflow_runs: z.array(run) })
         .parse(
           await read(
             `repos/${repo.github}/actions/workflows/${workflow.id}/runs` +
-              `?branch=${encodeURIComponent(defaultBranch)}&per_page=1`,
+              `?branch=${encodeURIComponent(defaultBranch)}&per_page=20`,
           ),
         );
-      const item = response.workflow_runs[0];
-      if (!item) {
+      if (!response.workflow_runs.length) {
         if (response.total_count) throw new Fault('默认分支 CI 最新结果缺失', 502);
         continue;
       }
-      if (item.workflow_id !== workflow.id) throw new Fault('CI 工作流身份不一致', 502);
-      if (!isGenuineDefaultBranchRun(item, defaultBranch, repo.github)) continue;
+      if (response.workflow_runs.some((entry) => entry.workflow_id !== workflow.id))
+        throw new Fault('CI 工作流身份不一致', 502);
+      const item = response.workflow_runs.find((entry) =>
+        isGenuineDefaultBranchRun(entry, defaultBranch, repo.github),
+      );
+      if (!item) continue;
       workflowSnapshots[`${workflow.id}:${defaultBranch}`] = toWorkflowSnapshot(
         item,
         defaultBranch,
@@ -314,20 +319,30 @@ export async function readMaintenanceCiFreshness(
     .parse(
       await read(
         `repos/${repo.github}/actions/workflows/${ci.workflowId}/runs` +
-          `?branch=${encodeURIComponent(ci.branch)}&per_page=1`,
+          `?branch=${encodeURIComponent(ci.branch)}&per_page=20`,
       ),
     );
-  const item = response.workflow_runs[0];
-  if (!item && response.total_count) throw new Fault('默认分支 CI 最新结果缺失', 502);
-  if (item && item.workflow_id !== ci.workflowId) throw new Fault('CI 工作流身份不一致', 502);
-  const workflow =
-    item && isGenuineDefaultBranchRun(item, ci.branch, repo.github)
-      ? toWorkflowSnapshot(item, ci.branch, checkedAt)
-      : undefined;
+  if (!response.workflow_runs.length) {
+    if (response.total_count) throw new Fault('默认分支 CI 最新结果缺失', 502);
+    return {
+      defaultBranch: ci.branch,
+      defaultBranchHeadSha,
+      totalCount: 0,
+      checkedAt,
+    };
+  }
+  if (response.workflow_runs.some((entry) => entry.workflow_id !== ci.workflowId))
+    throw new Fault('CI 工作流身份不一致', 502);
+  const item = response.workflow_runs.find((entry) =>
+    isGenuineDefaultBranchRun(entry, ci.branch, repo.github),
+  );
+  if (!item)
+    throw new Fault('默认分支 CI 最新运行列表中未找到真实默认分支记录，无法确认失败是否仍有效', 502);
   return {
     defaultBranch: ci.branch,
     defaultBranchHeadSha,
-    ...(workflow ? { workflow } : {}),
+    totalCount: response.total_count,
+    workflow: toWorkflowSnapshot(item, ci.branch, checkedAt),
     checkedAt,
   };
 }

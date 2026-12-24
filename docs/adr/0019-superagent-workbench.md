@@ -450,14 +450,14 @@ introducing a second work scheduler:
 
 - **Default-branch CI provenance & freshness polling**: `readMaintenanceCandidates` queries
   GitHub's default branch, its current tip SHA (`repos/:owner/:repo/branches/:defaultBranch`),
-  and the newest run per workflow (`workflows/:id/runs?branch=:defaultBranch&per_page=1`),
+  and a bounded single page per workflow (`workflows/:id/runs?branch=:defaultBranch&per_page=20`),
   excluding `pull_request` / `pull_request_target` events and foreign `head_repository` fork runs
-  so fork PRs cannot spoof default-branch CI. Newer passing or pending runs supersede old
-  failures and update the retained workflow health snapshot. For failing latest runs only, the
-  adapter fetches bounded failed jobs (`runs/:id/jobs?per_page=100`, up to 20) into candidate
-  evidence without spending model turns while waiting for `minimumAgeMinutes`. Failures whose
-  `head_sha !== defaultBranchHeadSha` fail the freshness judgment (`默认分支已推进到新提交`) and
-  stay local observations.
+  so fork PRs targeting the default branch name cannot spoof or blind genuine default-branch CI.
+  Newer passing or pending runs supersede old failures and update the retained workflow health
+  snapshot. For failing latest runs only, the adapter fetches bounded failed jobs
+  (`runs/:id/jobs?per_page=100`, up to 20) into candidate evidence without spending model turns
+  while waiting for `minimumAgeMinutes`. Failures whose `head_sha !== defaultBranchHeadSha` fail
+  the freshness judgment (`默认分支已推进到新提交`) and stay local observations.
 - **Bound-PR routing, deduplication & self-repair suppression**: Bound-PR CI stays exclusively on
   M2 `GitHubFollowUps` (excluded by `pullRequests.length > 0` plus event/repository guards).
   Logical dedup (`${repoId}:ci:${workflowId}:${branch}:${headSha}`) and an active-workflow guard

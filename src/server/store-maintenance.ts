@@ -6,6 +6,7 @@ import {
   type MaintenanceRule,
 } from '../shared/maintenance.ts';
 import { hasImportedIssue } from '../shared/task-history.ts';
+import type { Task } from '../shared/types.ts';
 import { Fault, type StoreContext } from './store-core.ts';
 
 export type MaintenanceAuthorityPhase = 'assess' | 'create' | 'continue' | 'external_write';
@@ -216,6 +217,36 @@ export function validateMaintenanceSourceBinding(
   return { candidate, observation, rule };
 }
 
+/**
+ * Whether an unfinished CI maintenance Task still actively owns `(repoId, workflowId, branch)`
+ * for cross-commit deduplication. Exact-commit dedup (`candidateKey === candidateKey`) stays
+ * unconditional; cross-commit dedup ignores Tasks already host-held by invalid/stale maintenance
+ * authority while keeping user pauses (`pausedByUser: true`) and active repairs intact.
+ */
+export function isActiveWorkflowCiTask(
+  ctx: StoreContext,
+  task: Task,
+  workflowId: number,
+  branch: string,
+): boolean {
+  if (
+    ['done', 'cancelled'].includes(task.stage) ||
+    task.maintenanceOrigin?.kind !== 'ci' ||
+    task.maintenanceOrigin.ci?.workflowId !== workflowId ||
+    task.maintenanceOrigin.ci?.branch !== branch
+  )
+    return false;
+  if (task.control === 'paused' && !task.pausedByUser) {
+    const code = task.blockedDescriptor?.code;
+    if (code?.startsWith('maintenance_') && code !== 'maintenance_admission_paused') return false;
+    const check = revalidateMaintenanceAuthority(ctx, task.maintenanceOrigin, 'continue', {
+      taskId: task.id,
+    });
+    if (!check.ok && check.code !== 'maintenance_admission_paused') return false;
+  }
+  return true;
+}
+
 /** Default kind-specific freshness check: no-op for Issue; default-branch CI verifies HEAD & latest run. */
 export function validateKindFreshness(
   ctx: StoreContext,
@@ -265,11 +296,19 @@ export function validateKindFreshness(
       (workflowState.latestRunId !== undefined && workflowState.latestRunId > ci.runId) ||
       (workflowState.latestRunId === ci.runId &&
         (workflowState.latestRunAttempt ?? 1) > ci.runAttempt);
-    if ((phase === 'assess' || phase === 'create') && workflowState.latestStatus !== 'completed' && newerRun)
+    if (
+      (phase === 'assess' || phase === 'create' || phase === 'external_write') &&
+      newerRun &&
+      (workflowState.latestStatus !== 'completed' ||
+        !FAILING_CI_CONCLUSIONS.has(workflowState.latestConclusion ?? ''))
+    )
       return {
         ok: false,
         code: 'maintenance_ci_superseded',
-        reason: '默认分支工作流已有更新运行，暂停旧 CI 评估',
+        reason:
+          phase === 'external_write'
+            ? '默认分支工作流已有更新运行，暂停合并以核对最新 CI 状态'
+            : '默认分支工作流已有更新运行，暂停旧 CI 评估',
       };
   }
   const tipSha = health?.defaultBranch === ci.branch ? health.defaultBranchHeadSha : undefined;
@@ -398,10 +437,7 @@ export function revalidateMaintenanceAuthority(
       if (
         auth.kind === 'ci' &&
         auth.ci &&
-        !['done', 'cancelled'].includes(task.stage) &&
-        task.maintenanceOrigin?.kind === 'ci' &&
-        task.maintenanceOrigin.ci?.workflowId === auth.ci.workflowId &&
-        task.maintenanceOrigin.ci?.branch === auth.ci.branch
+        isActiveWorkflowCiTask(ctx, task, auth.ci.workflowId, auth.ci.branch)
       )
         return true;
       return false;

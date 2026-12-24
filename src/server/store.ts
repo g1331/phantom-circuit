@@ -1149,6 +1149,9 @@ export class Store {
   ) {
     return storeMaintenance.assertMaintenanceAuthority(this.ctx, auth, phase, options);
   }
+  isActiveWorkflowCiTask(task: Task, workflowId: number, branch: string) {
+    return storeMaintenance.isActiveWorkflowCiTask(this.ctx, task, workflowId, branch);
+  }
   sourceAuthority(messageId: string, projectId: string, repoId?: string) {
     const message = this.get('message', messageId);
     if (!message || message.projectId !== projectId) throw new Fault('来源消息不属于当前项目', 403);

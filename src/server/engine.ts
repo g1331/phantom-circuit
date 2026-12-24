@@ -1899,13 +1899,14 @@ export class Engine {
                     (e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_')) ||
                     (maintenanceCheck !== undefined && !maintenanceCheck.ok);
                   if (maintenanceHold) {
+                    const code =
+                      e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
+                        ? e.descriptor.code
+                        : maintenanceCheck && !maintenanceCheck.ok
+                          ? maintenanceCheck.code
+                          : 'maintenance_authority_invalid';
+                    if (code === 'maintenance_admission_paused') return;
                     if (current.control === 'active') {
-                      const code =
-                        e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
-                          ? e.descriptor.code
-                          : maintenanceCheck && !maintenanceCheck.ok
-                            ? maintenanceCheck.code
-                            : 'maintenance_authority_invalid';
                       const detail =
                         e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
                           ? e.message

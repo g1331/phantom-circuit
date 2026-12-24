@@ -399,7 +399,7 @@ export function MaintenanceObservationRow({
             ) : candidate.kind === 'ci' && !linkedWork.issue && linkedWork.pr ? (
               <span>{t('maintenance.noIssueMode')}</span>
             ) : null}
-            {candidate.kind === 'ci' && (linkedWork.issue || linkedWork.pr) && linkedWork.pr ? (
+            {candidate.kind === 'ci' && (linkedWork.issue || linkedWork.pr) ? (
               <span> · </span>
             ) : null}
             {linkedWork.prUrl && linkedWork.pr ? (

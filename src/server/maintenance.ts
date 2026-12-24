@@ -451,7 +451,9 @@ export class Maintenance {
     this.store.transaction(() => {
       const existing = this.store.get('maintenanceHealth', repo.id);
       const workflows = { ...(existing?.workflows ?? {}) };
-      if (freshness.workflow) workflows[`${ci.workflowId}:${ci.branch}`] = freshness.workflow;
+      const workflowKey = `${ci.workflowId}:${ci.branch}`;
+      if (freshness.workflow) workflows[workflowKey] = freshness.workflow;
+      else if (freshness.totalCount === 0) delete workflows[workflowKey];
       this.store.put('maintenanceHealth', repo.id, {
         id: repo.id,
         status: existing?.status ?? 'healthy',
@@ -497,10 +499,7 @@ export class Maintenance {
         candidate.kind === 'ci' &&
         candidate.workflowId !== undefined &&
         candidate.branch !== undefined &&
-        !['done', 'cancelled'].includes(task.stage) &&
-        task.maintenanceOrigin?.kind === 'ci' &&
-        task.maintenanceOrigin.ci?.workflowId === candidate.workflowId &&
-        task.maintenanceOrigin.ci?.branch === candidate.branch
+        this.store.isActiveWorkflowCiTask(task, candidate.workflowId, candidate.branch)
       )
         return true;
       if (task.pr !== undefined && candidate.pullRequests.includes(task.pr)) return true;
