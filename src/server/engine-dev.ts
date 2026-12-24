@@ -20,6 +20,7 @@ import {
   tripOf,
   type EngineHost,
 } from './engine-helpers.ts';
+import { applyAuthorityHold } from './control-plane.ts';
 
 const deliveryTextInput = z.object({
   commitMessage: z
@@ -274,25 +275,14 @@ export async function develop(host: EngineHost, run: Run) {
     host.store.finishRun(run.id, paused ? 'paused' : 'failed', String(e), {
       descriptor: diagnosticDescriptor('dev_failed', String(e)),
     });
-    if (paused || externalDevelopmentHeld(host.store.task(run.taskId!))) return;
-    const maintenanceHold =
-      e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
-    if (maintenanceHold) {
-      if (e.descriptor?.code === 'maintenance_admission_paused') return;
-      const current = host.store.task(run.taskId!);
-      if (!current.pausedByUser && current.control === 'active')
-        host.block(
-          run.taskId!,
-          e.message,
-          {
-            source: 'host',
-            reason: 'maintenance_authority_invalid',
-            runId: run.id,
-          },
-          e.descriptor,
-        );
-      return;
-    }
+    const hold = applyAuthorityHold(host.store, host, host.store.task(run.taskId!), {
+      error: e,
+      phase: 'continue',
+      aborted: paused,
+      run,
+      reason: 'maintenance_authority_invalid',
+    });
+    if (hold.handled) return;
     host.block(run.taskId!, String(e), {
       source: 'host',
       reason: 'task_blocked',

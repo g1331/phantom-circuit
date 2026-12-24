@@ -27,20 +27,18 @@ import {
   mergeReady,
   type EngineHost,
 } from './engine-helpers.ts';
+import { applyAuthorityHold, evaluateWorkAuthority } from './control-plane.ts';
 
 export async function finalize(host: EngineHost, task: Task) {
   await host.collectFeedback(task);
   task = host.store.task(task.id);
-  if (task.maintenanceOrigin) {
-    const check = host.store.revalidateMaintenanceAuthority(
-      task.maintenanceOrigin,
-      'external_write',
-      { taskId: task.id },
-    );
-    if (!check.ok) {
-      if (check.code === 'maintenance_admission_paused') return;
-      throw new Fault(check.reason, 409, { code: check.code, detail: check.reason });
-    }
+  const preAuthority = evaluateWorkAuthority(host.store, task, 'external_write');
+  if (!preAuthority.ok) {
+    if (preAuthority.kind === 'user_pause' || preAuthority.kind === 'admission_pause') return;
+    throw new Fault(preAuthority.reason, preAuthority.kind === 'repo_unauthorized' ? 403 : 409, {
+      code: preAuthority.code,
+      detail: preAuthority.reason,
+    });
   }
   if (task.pendingFeedback?.length || new FollowUps(host.store).queued(task.id).length) return;
   if (!mergeReady(task)) throw new Fault('缺少当前版本的测试或 Policy 2 评审证据');
@@ -75,18 +73,19 @@ export async function finalize(host: EngineHost, task: Task) {
     !mergeReady(accepted)
   )
     return;
-  if (accepted.maintenanceOrigin) {
-    if (accepted.maintenanceOrigin.kind === 'ci')
-      await host.maintenance.refreshCiFreshness(accepted);
-    const check = host.store.revalidateMaintenanceAuthority(
-      accepted.maintenanceOrigin,
-      'external_write',
-      { taskId: accepted.id },
+  if (accepted.maintenanceOrigin?.kind === 'ci')
+    await host.maintenance.refreshCiFreshness(accepted);
+  const mergeAuthority = evaluateWorkAuthority(host.store, accepted, 'external_write');
+  if (!mergeAuthority.ok) {
+    if (mergeAuthority.kind === 'user_pause' || mergeAuthority.kind === 'admission_pause') return;
+    throw new Fault(
+      mergeAuthority.reason,
+      mergeAuthority.kind === 'repo_unauthorized' ? 403 : 409,
+      {
+        code: mergeAuthority.code,
+        detail: mergeAuthority.reason,
+      },
     );
-    if (!check.ok) {
-      if (check.code === 'maintenance_admission_paused') return;
-      throw new Fault(check.reason, 409, { code: check.code, detail: check.reason });
-    }
   }
   task = host.store.updateTask(task.id, {
     mergeApproval: { head: task.head!, base: task.base! },
@@ -254,23 +253,14 @@ export async function completed(host: EngineHost, task: Task) {
     host.block(task.id, '远端合并核对期间任务证据发生变化，需要 PM 核对');
     return;
   }
-  if (latest.maintenanceOrigin) {
-    const check = host.store.revalidateMaintenanceAuthority(
-      latest.maintenanceOrigin,
-      'external_write',
-      { taskId: latest.id },
-    );
-    if (!check.ok) {
-      if (check.code === 'maintenance_admission_paused') return;
-      if (!latest.pausedByUser && latest.control === 'active')
-        host.block(
-          task.id,
-          check.reason,
-          { source: 'host', reason: 'maintenance_authority_invalid' },
-          { code: check.code, detail: check.reason },
-        );
-      return;
-    }
+  const completionAuthority = evaluateWorkAuthority(host.store, latest, 'external_write');
+  if (!completionAuthority.ok) {
+    applyAuthorityHold(host.store, host, latest, {
+      verdict: completionAuthority,
+      phase: 'external_write',
+      reason: 'maintenance_authority_invalid',
+    });
+    return;
   }
   if (hasImportedIssue(task)) {
     if (host.store.project(task.projectId).admissionPaused) return;

@@ -4,6 +4,7 @@ import { taskDeliveryPR } from '../shared/task-history.ts';
 import { GitHub } from './github.ts';
 import { FollowUps } from './follow-ups.ts';
 import { Store, Fault, redact, now } from './store.ts';
+import { evaluateWorkAuthority, isAuthorityFault } from './control-plane.ts';
 
 const entry = z.object({
   id: z.number(),
@@ -171,32 +172,23 @@ export class GitHubFollowUps {
     if (input.disposition.action === 'rework' && task.stage !== 'done') return;
     const assertReplyAllowed = () => {
       const liveTask = this.store.task(input.taskId);
-      const liveRepo = this.store.repo(liveTask.repoId);
-      if (!liveRepo.authorized) throw new Fault('仓库尚未授权外部写入', 403);
-      if (
-        (liveTask.issueOrigin || liveTask.maintenanceOrigin) &&
-        this.store.project(liveTask.projectId).admissionPaused
-      )
-        throw new Fault('团队已暂停接收工作', 409, {
-          code: 'maintenance_admission_paused',
-          detail: '团队已暂停接收工作',
+      const verdict = evaluateWorkAuthority(this.store, liveTask, 'external_write', {
+        ignoreUserPause: true,
+      });
+      if (!verdict.ok) {
+        throw new Fault(verdict.reason, verdict.kind === 'repo_unauthorized' ? 403 : 409, {
+          code: verdict.code,
+          detail: verdict.reason,
         });
-      if (liveTask.maintenanceOrigin)
-        this.store.assertMaintenanceAuthority(liveTask.maintenanceOrigin, 'external_write', {
-          taskId: liveTask.id,
-        });
-      return liveRepo;
+      }
+      return this.store.repo(liveTask.repoId);
     };
     let repo: ReturnType<Store['repo']>;
     try {
       repo = assertReplyAllowed();
     } catch (error) {
       if (retry) throw error;
-      if (
-        error instanceof Fault &&
-        (error.status === 403 || !!error.descriptor?.code?.startsWith('maintenance_'))
-      )
-        return;
+      if (isAuthorityFault(error)) return;
       throw error;
     }
     const marker = `<!-- phantom-followup:${id} -->`;
