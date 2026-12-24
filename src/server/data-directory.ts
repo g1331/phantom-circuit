@@ -154,6 +154,7 @@ const knownKinds = {
   maintenanceRule: true,
   maintenanceCandidate: true,
   maintenanceObservation: true,
+  maintenanceReply: true,
   maintenanceHealth: true,
   followUp: true,
   collaboration: true,

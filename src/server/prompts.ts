@@ -72,6 +72,19 @@ export function taskPrompt(task: Task) {
       feedback: task.feedback,
       issue: task.issueUrl,
       issueRegistration: task.issueRegistration,
+      ...(task.maintenanceOrigin
+        ? {
+            maintenanceAuthorization: {
+              ruleId: task.maintenanceOrigin.ruleId,
+              ruleName: task.maintenanceOrigin.ruleName,
+              policyVersion: task.maintenanceOrigin.policyVersion,
+              authorizationVersionId: task.maintenanceOrigin.authorizationVersionId,
+              kind: task.maintenanceOrigin.kind,
+              scope: task.maintenanceOrigin.scope,
+              url: task.maintenanceOrigin.url,
+            },
+          }
+        : {}),
       branch: task.branch,
       documentChanges: task.documentChanges,
     },

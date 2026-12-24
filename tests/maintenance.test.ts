@@ -20,6 +20,7 @@ const settings = {
 const old = '2026-01-01T00:00:00Z';
 const issue = (number = 1) => ({
   id: number,
+  node_id: `I_issue_${number}`,
   number,
   title: `Issue ${number}`,
   body: 'Fix documentation',
@@ -124,7 +125,8 @@ test('versioned observe rules retain complete source evidence without work or wr
     assert.equal(page.observations.length, 2);
     assert(page.observations.every((item) => item.wouldAccept));
     assert(page.observations.every((item) => item.execution === 'observation_only'));
-    assert.equal(page.automaticExecutionAvailable, false);
+    assert.equal(page.automaticExecutionAvailable, true);
+    assert.deepEqual(page.automaticExecutionKinds, ['issue']);
     for (const item of page.observations) {
       assert(!('body' in item.candidate));
       assert(!('evidence' in item.candidate));
@@ -133,7 +135,14 @@ test('versioned observe rules retain complete source evidence without work or wr
       assert(detail.observation.recommendation.includes(settings.scope));
       assert.equal(detail.rule.id, item.authorizationVersionId);
     }
-    for (const kind of ['task', 'run', 'message', 'operation', 'sourceReply'] as const)
+    for (const kind of [
+      'task',
+      'run',
+      'message',
+      'operation',
+      'sourceReply',
+      'maintenanceReply',
+    ] as const)
       assert.equal(f.store.list(kind).length, 0, kind);
     assert.throws(() => f.maintenance.save(f.repo.id, settings, rule.ruleId), /已变化/);
     const next = f.maintenance.save(
@@ -288,8 +297,10 @@ test('restart preserves rule authorization history and team and individual pause
   }
 });
 
-function recordWithoutCandidate<T extends { candidate: unknown }>(record: T) {
-  const { candidate, ...observation } = record;
+function recordWithoutCandidate<
+  T extends { candidate: unknown; ruleName?: unknown; linkedWork?: unknown; replies?: unknown },
+>(record: T) {
+  const { candidate, ruleName, linkedWork, replies, ...observation } = record;
   return observation;
 }
 

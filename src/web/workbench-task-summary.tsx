@@ -30,8 +30,10 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
     ['tests', 'review', 'outcome', 'reply'].includes(node.key),
   );
   const prUrl = deliveryPRUrl(task);
+  const maintenance = task.maintenanceOrigin;
   const hasFacts =
     task.issueOrigin ||
+    maintenance ||
     owner ||
     task.ownerRunId ||
     task.worktree ||
@@ -58,6 +60,12 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                   })}
                 >
                   GitHub Issue #{entry.input.number}
+                </a>
+              ) : maintenance ? (
+                <a href={maintenance.url} target="_blank" rel="noreferrer">
+                  {maintenance.kind === 'issue'
+                    ? `GitHub Issue #${maintenance.issue?.number ?? task.issue}`
+                    : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}`}
                 </a>
               ) : (
                 <span>{task.issueOrigin ? 'GitHub' : t('flow.sourceWeb')}</span>
@@ -89,6 +97,13 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                     <Github size={15} />
                     GitHub Issue #{entry?.input.number ?? task.issue}
                   </a>
+                ) : maintenance ? (
+                  <a href={maintenance.url} target="_blank" rel="noreferrer">
+                    <Github size={15} />
+                    {maintenance.kind === 'issue'
+                      ? `GitHub Issue #${maintenance.issue?.number ?? task.issue}`
+                      : `GitHub CI · ${maintenance.ci?.workflowName ?? maintenance.selector}`}
+                  </a>
                 ) : (
                   <span>
                     <MessageSquare size={15} />
@@ -97,6 +112,17 @@ export function WorkSummary({ task, state }: { task: Task; state: Snapshot }) {
                 )}
               </dd>
             </div>
+            {maintenance && (
+              <div>
+                <dt>{t('maintenance.authorization')}</dt>
+                <dd>
+                  <a href={routeHref({ page: 'sources', projectId: task.projectId })}>
+                    {maintenance.ruleName} · v{maintenance.policyVersion}
+                  </a>
+                  <span> · {maintenance.scope}</span>
+                </dd>
+              </div>
+            )}
             {(owner || task.ownerRunId) && (
               <div>
                 <dt>{t('flow.owner')}</dt>

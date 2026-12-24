@@ -1,5 +1,6 @@
 import { Intake } from './intake.ts';
 import { Maintenance } from './maintenance.ts';
+import type { MaintenanceRule } from '../shared/maintenance.ts';
 import { FollowUps } from './follow-ups.ts';
 import type { Collaboration } from '../shared/collaboration.ts';
 import { GitHubFollowUps } from './github-follow-ups.ts';
@@ -216,7 +217,12 @@ export class Engine {
   ) {
     this.host = this.createHost();
     this.intake = new Intake(store, github, (message) => this.chat(message));
-    this.maintenance = new Maintenance(store, github);
+    this.maintenance = new Maintenance(
+      store,
+      github,
+      (message) => this.chat(message),
+      (rule) => this.onMaintenanceRuleUpdated(rule),
+    );
     this.injectedFactory = createAgent;
     this.stallMs = options.stallMs ?? 20 * 60_000;
     this.loopRepeats = options.loopRepeats ?? 5;
@@ -224,6 +230,30 @@ export class Engine {
       this.store.event('runtime', `运行版本证据不可用：${redact(String(error))}`);
       return { kind: 'unknown', source: runtimePath() };
     });
+  }
+  private onMaintenanceRuleUpdated(rule: MaintenanceRule) {
+    for (const run of this.store.activeRuns()) {
+      if (run.role === 'pm' && run.sourceMessageId) {
+        const source = this.store.get('message', run.sourceMessageId);
+        if (
+          source?.maintenanceOrigin?.repoId === rule.repoId &&
+          source.maintenanceOrigin.ruleId === rule.ruleId &&
+          source.maintenanceOrigin.authorizationVersionId !== rule.id
+        )
+          this.active.get(run.id)?.abort.abort();
+      }
+      if (run.taskId && run.role !== 'pm') {
+        const task = this.store.get('task', run.taskId);
+        if (
+          task?.maintenanceOrigin?.repoId === rule.repoId &&
+          task.maintenanceOrigin.ruleId === rule.ruleId &&
+          !this.store.revalidateMaintenanceAuthority(task.maintenanceOrigin, 'continue', {
+            taskId: task.id,
+          }).ok
+        )
+          this.active.get(run.id)?.abort.abort();
+      }
+    }
   }
   /**
    * Read the repository's conventions from its trunk and record them as the team's repository
@@ -374,7 +404,9 @@ export class Engine {
         .filter(
           (item) =>
             item.status === 'pending' ||
-            (item.status === 'recoverable' && this.intake.hasFinalNoAction(item.sourceMessageId)),
+            (item.status === 'recoverable' &&
+              (this.intake.hasFinalNoAction(item.sourceMessageId) ||
+                this.maintenance.hasFinalNoAction(item.sourceMessageId))),
         )
         .map((item) =>
           this.recoverItem(item, { source: 'host', reason: 'startup_recovery' }).catch((error) => {
@@ -757,6 +789,24 @@ export class Engine {
           this.store.sourceAuthority(message.id, message.projectId);
           if (this.store.project(message.projectId).admissionPaused) return '';
         }
+        if (message.maintenanceOrigin) {
+          this.store.sourceAuthority(message.id, message.projectId);
+          const check = this.store.revalidateMaintenanceAuthority(
+            message.maintenanceOrigin,
+            'assess',
+            { sourceMessageId: message.id },
+          );
+          if (!check.ok) {
+            if (check.code === 'maintenance_admission_paused') return '';
+            const fault = new Fault(check.reason, 409, {
+              code: check.code,
+              detail: check.reason,
+            });
+            this.store.updateMessage(message.id, { status: 'failed', draftStatus: 'failed' });
+            this.maintenance.settle(message, fault);
+            throw fault;
+          }
+        }
         this.store.updateMessage(message.id, {
           status: 'running',
           draftStatus: 'running',
@@ -770,18 +820,23 @@ export class Engine {
             undefined,
             message.origin
               ? 'GitHub Issue 外部请求'
-              : recovering
-                ? '恢复：处理排队消息'
-                : retry
-                  ? '恢复：重试用户消息'
-                  : '用户消息',
+              : message.maintenanceOrigin
+                ? '维护规则自动评估'
+                : recovering
+                  ? '恢复：处理排队消息'
+                  : retry
+                    ? '恢复：重试用户消息'
+                    : '用户消息',
           );
           this.store.updateMessage(message.id, { status: 'completed', draftStatus: 'completed' });
           this.intake.settle(message);
+          this.maintenance.settle(message);
           return reply;
         } catch (e) {
+          if (this.stopping) throw e;
           this.store.updateMessage(message.id, { status: 'failed', draftStatus: 'failed' });
           this.intake.settle(message, e);
+          this.maintenance.settle(message, e);
           throw e;
         }
       }),
@@ -1064,6 +1119,34 @@ export class Engine {
       this.store.sourceAuthority(recoverySource.id, current.projectId);
       if (this.store.project(current.projectId).admissionPaused) return current;
     }
+    if (recoverySource?.maintenanceOrigin && !current.taskId) {
+      if (this.maintenance.hasFinalNoAction(recoverySource.id)) {
+        if (this.store.unresolvedSteers().some((operation) => operation.runId === current.oldRunId))
+          return current;
+        this.store.finishRecovery(current.id, 'cancelled');
+        this.store.updateMessage(recoverySource.id, {
+          status: 'completed',
+          draftStatus: 'completed',
+        });
+        return this.store.get('recovery', current.id);
+      }
+      this.store.sourceAuthority(recoverySource.id, current.projectId);
+      const check = this.store.revalidateMaintenanceAuthority(
+        recoverySource.maintenanceOrigin,
+        'assess',
+        { sourceMessageId: recoverySource.id },
+      );
+      if (!check.ok) {
+        if (check.code === 'maintenance_admission_paused') return current;
+        this.store.finishRecovery(current.id, 'cancelled');
+        this.store.updateMessage(recoverySource.id, { status: 'failed', draftStatus: 'failed' });
+        this.maintenance.settle(
+          recoverySource,
+          new Fault(check.reason, 409, { code: check.code, detail: check.reason }),
+        );
+        return this.store.get('recovery', current.id);
+      }
+    }
     const oldRun = this.store.get('run', item.oldRunId);
     if (!oldRun) return this.store.get('recovery', item.id);
     const task = item.taskId ? this.store.get('task', item.taskId) : undefined;
@@ -1071,6 +1154,28 @@ export class Engine {
       if (isExternalDelivery(task)) return current;
       this.store.finishRecovery(item.id, 'cancelled');
       return this.store.get('recovery', item.id);
+    }
+    if (task?.pausedByUser && context?.source !== 'user') return current;
+    if (task?.maintenanceOrigin && oldRun.role !== 'pm') {
+      const check = this.store.revalidateMaintenanceAuthority(task.maintenanceOrigin, 'continue', {
+        taskId: task.id,
+      });
+      if (!check.ok) {
+        if (check.code !== 'maintenance_admission_paused' && !task.pausedByUser) {
+          this.store.updateTaskControl(
+            task.id,
+            {
+              control: 'paused',
+              pausedByUser: false,
+              blocked: check.reason,
+              blockedDescriptor: { code: check.code, detail: check.reason },
+            },
+            'pause',
+            { source: 'host', reason: 'maintenance_authority_invalid' },
+          );
+        }
+        return current;
+      }
     }
     if (task && oldRun.role !== 'pm') {
       await this.checkExternalMerge(task);
@@ -1168,10 +1273,51 @@ export class Engine {
           this.store.finishRecovery(item.id, 'cancelled');
           return;
         }
+        if (source?.maintenanceOrigin) {
+          const check = this.store.revalidateMaintenanceAuthority(
+            source.maintenanceOrigin,
+            task ? 'continue' : 'assess',
+            { taskId: task?.id, sourceMessageId: source.id },
+          );
+          if (!check.ok) {
+            if (check.code === 'maintenance_admission_paused') return;
+            this.store.finishRecovery(item.id, 'cancelled');
+            this.store.updateMessage(source.id, { status: 'failed', draftStatus: 'failed' });
+            this.maintenance.settle(
+              source,
+              new Fault(check.reason, 409, { code: check.code, detail: check.reason }),
+            );
+            return;
+          }
+        } else if (task?.maintenanceOrigin) {
+          const liveTask = this.store.task(task.id);
+          if (liveTask.pausedByUser && context?.source !== 'user') return;
+          const check = this.store.revalidateMaintenanceAuthority(
+            task.maintenanceOrigin,
+            'continue',
+            { taskId: task.id },
+          );
+          if (!check.ok) {
+            if (check.code !== 'maintenance_admission_paused' && !liveTask.pausedByUser) {
+              this.store.updateTaskControl(
+                liveTask.id,
+                {
+                  control: 'paused',
+                  pausedByUser: false,
+                  blocked: check.reason,
+                  blockedDescriptor: { code: check.code, detail: check.reason },
+                },
+                'pause',
+                { source: 'host', reason: 'maintenance_authority_invalid' },
+              );
+            }
+            return;
+          }
+        }
         const settle = (status: 'completed' | 'failed') => {
           // Manual policy marked it failed at restart; a later successful resume settles it too.
           if (
-            (source?.role === 'user' || source?.origin) &&
+            (source?.role === 'user' || source?.origin || source?.maintenanceOrigin) &&
             this.store.get('message', source.id)?.status !== 'completed'
           )
             this.store.updateMessage(source.id, { status, draftStatus: status });
@@ -1198,10 +1344,12 @@ export class Engine {
           );
         } catch (error) {
           settle('failed');
+          if (source?.maintenanceOrigin) this.maintenance.settle(source, error);
           throw error;
         }
         settle('completed');
         if (source?.origin) this.intake.settle(source);
+        if (source?.maintenanceOrigin) this.maintenance.settle(source);
       });
       if (validationRecovery) void this.track(pending.finally(() => this.mergeBusy.delete(marker)));
       else await pending;
@@ -1277,10 +1425,7 @@ export class Engine {
       this.mergeBusy.add(marker);
       void this.track(
         this.review(run, task, axis)
-          .catch(async (error) => {
-            this.block(task.id, this.pauseReason(error));
-            await this.incidentForRun(run, error, `review:${axis}`);
-          })
+          .catch((error) => engineReview.handleReviewFailure(this.host, run, task, axis, error))
           .finally(() => this.mergeBusy.delete(marker)),
       );
       return this.store.get('recovery', item.id);
@@ -1302,8 +1447,17 @@ export class Engine {
     if (!existing || existing.projectId !== projectId)
       throw new Fault('Clarification 不属于当前项目', 403);
     const externalSource = this.store.get('message', existing.sourceMessageId);
-    if (externalSource?.origin && this.store.project(projectId).admissionPaused)
+    if (
+      (externalSource?.origin || externalSource?.maintenanceOrigin) &&
+      this.store.project(projectId).admissionPaused
+    )
       throw new Fault('团队已暂停接收工作', 409);
+    if (externalSource?.maintenanceOrigin)
+      this.store.assertMaintenanceAuthority(
+        externalSource.maintenanceOrigin,
+        existing.taskId ? 'continue' : 'assess',
+        { taskId: existing.taskId, sourceMessageId: externalSource.id },
+      );
     const value = this.store.answerClarification(projectId, clarificationId, answers);
     // Review answers are consumed by the durable scheduler, never by PM.
     if (value.review) return value;
@@ -1323,6 +1477,24 @@ export class Engine {
                 disposition: task
                   ? { status: 'accepted', messageId: source.id, taskId: task.id }
                   : { status: 'assessing', messageId: source.id },
+              });
+              this.store.updateMessage(source.id, { status: 'running', draftStatus: 'running' });
+            });
+        }
+        if (source.maintenanceOrigin) {
+          const authority = this.store.sourceAuthority(source.id, projectId, task?.repoId);
+          this.store.assertMaintenanceAuthority(
+            source.maintenanceOrigin,
+            task ? 'continue' : 'assess',
+            { taskId: task?.id, sourceMessageId: source.id },
+          );
+          if (authority.maintenance)
+            this.store.transaction(() => {
+              this.store.put('maintenanceObservation', authority.maintenance!.observation.id, {
+                ...authority.maintenance!.observation,
+                execution: task ? 'accepted' : 'assessing',
+                executionReason: undefined,
+                updatedAt: now(),
               });
               this.store.updateMessage(source.id, { status: 'running', draftStatus: 'running' });
             });
@@ -1350,18 +1522,20 @@ export class Engine {
                 task,
                 '用户回答产品澄清',
               );
-              if (source.origin) {
+              if (source.origin || source.maintenanceOrigin) {
                 this.store.updateMessage(source.id, {
                   status: 'completed',
                   draftStatus: 'completed',
                 });
                 this.intake.settle(source);
+                this.maintenance.settle(source);
               }
               return reply;
             } catch (error) {
-              if (source.origin) {
+              if (source.origin || source.maintenanceOrigin) {
                 this.store.updateMessage(source.id, { status: 'failed', draftStatus: 'failed' });
                 this.intake.settle(source, error);
+                this.maintenance.settle(source, error);
               }
               throw error;
             }
@@ -1374,6 +1548,7 @@ export class Engine {
   cancelClarification(projectId: string, clarificationId: string, context?: TaskControlContext) {
     const value = this.store.cancelClarification(projectId, clarificationId);
     if (value.review) return value;
+    this.maintenance.cancelClarification(value);
     if (value.taskId) {
       const task = this.store.get('task', value.taskId);
       if (task && !['done', 'cancelled'].includes(task.stage))
@@ -1568,6 +1743,32 @@ export class Engine {
           void this.track(this.retrospective(task));
         }
 
+        if (task.maintenanceOrigin && !['done', 'cancelled'].includes(task.stage)) {
+          const check = this.store.revalidateMaintenanceAuthority(
+            task.maintenanceOrigin,
+            'continue',
+            { taskId: task.id },
+          );
+          if (!check.ok) {
+            if (
+              check.code !== 'maintenance_admission_paused' &&
+              !task.pausedByUser &&
+              task.control === 'active'
+            )
+              this.store.updateTaskControl(
+                task.id,
+                {
+                  control: 'paused',
+                  pausedByUser: false,
+                  blocked: check.reason,
+                  blockedDescriptor: { code: check.code, detail: check.reason },
+                },
+                'pause',
+                { source: 'host', reason: 'maintenance_authority_invalid' },
+              );
+            continue;
+          }
+        }
         if (task.reviewClarificationId) {
           const key = `clarification:${task.id}`;
           if (!this.mergeBusy.has(key)) {
@@ -1601,7 +1802,50 @@ export class Engine {
             this.mergeBusy.add(key);
             void this.track(
               this.evaluateFeedback(task)
-                .catch((e) => this.block(task.id, this.pauseReason(e)))
+                .catch((e) => {
+                  const current = this.store.task(task.id);
+                  if (this.stopping || current.pausedByUser || externalDevelopmentHeld(current))
+                    return;
+                  const maintenanceCheck = current.maintenanceOrigin
+                    ? this.store.revalidateMaintenanceAuthority(
+                        current.maintenanceOrigin,
+                        'continue',
+                        { taskId: current.id },
+                      )
+                    : undefined;
+                  const maintenanceHold =
+                    (e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_')) ||
+                    (maintenanceCheck !== undefined && !maintenanceCheck.ok);
+                  if (maintenanceHold) {
+                    if (current.control === 'active') {
+                      const code =
+                        e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
+                          ? e.descriptor.code
+                          : maintenanceCheck && !maintenanceCheck.ok
+                            ? maintenanceCheck.code
+                            : 'maintenance_authority_invalid';
+                      const detail =
+                        e instanceof Fault && e.descriptor?.code?.startsWith('maintenance_')
+                          ? e.message
+                          : maintenanceCheck && !maintenanceCheck.ok
+                            ? maintenanceCheck.reason
+                            : this.pauseReason(e);
+                      this.store.updateTaskControl(
+                        current.id,
+                        {
+                          control: 'paused',
+                          pausedByUser: false,
+                          blocked: detail,
+                          blockedDescriptor: { code, detail },
+                        },
+                        'pause',
+                        { source: 'host', reason: 'maintenance_authority_invalid' },
+                      );
+                    }
+                    return;
+                  }
+                  this.block(task.id, this.pauseReason(e));
+                })
                 .finally(() => this.mergeBusy.delete(key)),
             );
           }
@@ -1613,8 +1857,11 @@ export class Engine {
           void this.track(
             this.finalize(task)
               .catch(async (e) => {
-                this.block(task.id, this.pauseReason(e));
-                await this.incidentForTask(task, e, 'finalize');
+                const maintenanceHold =
+                  e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
+                const current = this.store.task(task.id);
+                if (!current.pausedByUser) this.block(task.id, this.pauseReason(e));
+                if (!maintenanceHold) await this.incidentForTask(task, e, 'finalize');
               })
               .finally(() => this.mergeBusy.delete(task.repoId)),
           );
@@ -1985,7 +2232,8 @@ export class Engine {
         const source = run.sourceMessageId
           ? this.store.get('message', run.sourceMessageId)
           : undefined;
-        if (run.projectId === projectId && source?.origin) this.active.get(run.id)?.abort.abort();
+        if (run.projectId === projectId && (source?.origin || source?.maintenanceOrigin))
+          this.active.get(run.id)?.abort.abort();
       }
     const tasks = this.store
       .list('task')
@@ -2022,7 +2270,11 @@ export class Engine {
         const source = item.sourceMessageId
           ? this.store.get('message', item.sourceMessageId)
           : undefined;
-        if (item.projectId === projectId && item.status === 'pending' && source?.origin)
+        if (
+          item.projectId === projectId &&
+          item.status === 'pending' &&
+          (source?.origin || source?.maintenanceOrigin)
+        )
           void this.track(this.recoverItem(item, { source: 'host', reason: 'team_resume' })).catch(
             (error) => this.store.event('recovery', String(error), { projectId }),
           );
