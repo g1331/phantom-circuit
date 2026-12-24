@@ -1,0 +1,20 @@
+name: M2 isolated execution-profiles acceptance
+on:
+  pull_request:
+    branches: [acceptance/m2-execution-profiles]
+  push:
+    branches: ['phantom/**']
+permissions:
+  contents: read
+jobs:
+  validate:
+    name: m2-profiles-real-acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scoped M2 execution profiles acceptance doc
+        run: |
+          test -s docs/m2-profiles-acceptance.md
+          grep -q '^# ' docs/m2-profiles-acceptance.md
+          lines=$(wc -l < docs/m2-profiles-acceptance.md)
+          test "$lines" -le 30
