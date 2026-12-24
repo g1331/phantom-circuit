@@ -41,6 +41,7 @@ export async function finalize(host: EngineHost, task: Task) {
       if (check.code === 'maintenance_admission_paused') return;
       throw new Fault(check.reason, 409, { code: check.code, detail: check.reason });
     }
+    await host.assertSandbox(host.store.repo(task.repoId), true);
   }
   if (task.pendingFeedback?.length || new FollowUps(host.store).queued(task.id).length) return;
   if (!mergeReady(task)) throw new Fault('缺少当前版本的测试或 Policy 2 评审证据');
@@ -87,6 +88,7 @@ export async function finalize(host: EngineHost, task: Task) {
       if (check.code === 'maintenance_admission_paused') return;
       throw new Fault(check.reason, 409, { code: check.code, detail: check.reason });
     }
+    await host.assertSandbox(host.store.repo(accepted.repoId), true);
   }
   task = host.store.updateTask(task.id, {
     mergeApproval: { head: task.head!, base: task.base! },

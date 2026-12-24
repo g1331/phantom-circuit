@@ -10,6 +10,7 @@ import type { Run, Task } from '../shared/types.ts';
 import { collaborationAction, Collaborations, delegationInput } from './collaboration.ts';
 import type { PullState } from './github.ts';
 import { domainContext, instructions, taskPrompt } from './prompts.ts';
+import { isSandboxHoldFault } from './sandbox.ts';
 import { jsonSchema } from './schemas.ts';
 import { Fault, redact } from './store.ts';
 import { parseStructuredReply } from './structured.ts';
@@ -116,6 +117,7 @@ export async function develop(host: EngineHost, run: Run) {
   try {
     ensureExecutable();
     let task = host.store.task(run.taskId!);
+    await host.assertSandbox(host.store.repo(task.repoId), !!task.maintenanceOrigin);
     const originalRevision = { head: task.head, base: task.base };
     const recoveringMerge = !!task.pendingMerge;
     if (task.devPhase !== 'finalize') task = await host.workspaces.prepare(task);
@@ -276,7 +278,8 @@ export async function develop(host: EngineHost, run: Run) {
     });
     if (paused || externalDevelopmentHeld(host.store.task(run.taskId!))) return;
     const maintenanceHold =
-      e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
+      e instanceof Fault &&
+      (!!e.descriptor?.code?.startsWith('maintenance_') || isSandboxHoldFault(e));
     if (maintenanceHold) {
       if (e.descriptor?.code === 'maintenance_admission_paused') return;
       const current = host.store.task(run.taskId!);
@@ -286,7 +289,9 @@ export async function develop(host: EngineHost, run: Run) {
           e.message,
           {
             source: 'host',
-            reason: 'maintenance_authority_invalid',
+            reason: isSandboxHoldFault(e)
+              ? (e.descriptor?.code ?? 'sandbox_unavailable')
+              : 'maintenance_authority_invalid',
             runId: run.id,
           },
           e.descriptor,

@@ -48,12 +48,15 @@ import type {
   Message,
   MessageDescriptor,
   OwnerMessage,
+  Repo,
   Run,
+  SandboxProbeReport,
   Task,
   TaskControlContext,
   ReviewResult,
   RecoveryItem,
 } from '../shared/types.ts';
+import { assertSandboxForExecution, isSandboxHoldFault } from './sandbox.ts';
 import {
   acceptedDocumentChanges,
   ClarificationPause,
@@ -88,6 +91,7 @@ export class Engine {
   >();
   private readonly stallMs: number;
   private readonly loopRepeats: number;
+  private readonly sandboxProbe?: () => Promise<SandboxProbeReport>;
   readonly active = new Map<string, ActiveExecution>();
   private chats = new Map<string, Promise<string>>();
   private timer?: NodeJS.Timeout;
@@ -214,6 +218,7 @@ export class Engine {
       deliverCompletion: (task) => this.deliverCompletion(task),
       cleanupCompleted: (task) => this.cleanupCompleted(task),
       retrospective: (task) => this.retrospective(task),
+      assertSandbox: (repo, isAutoMaintenance) => this.assertSandbox(repo, isAutoMaintenance),
     };
   }
   constructor(
@@ -224,6 +229,7 @@ export class Engine {
     createAgent?: AgentFactory,
     options: EngineOptions = {},
   ) {
+    this.sandboxProbe = options.sandboxProbe;
     this.host = this.createHost();
     this.intake = new Intake(store, github, (message) => this.chat(message));
     this.maintenance = new Maintenance(
@@ -232,6 +238,7 @@ export class Engine {
       (message) => this.chat(message),
       (rule) => this.onMaintenanceRuleUpdated(rule),
       (stale) => this.onMaintenanceStaleWork(stale),
+      this.sandboxProbe,
     );
     this.injectedFactory = createAgent;
     this.stallMs = options.stallMs ?? 20 * 60_000;
@@ -239,6 +246,12 @@ export class Engine {
     this.deliveryRuntime = captureDeliveryRuntime().catch((error: unknown) => {
       this.store.event('runtime', `运行版本证据不可用：${redact(String(error))}`);
       return { kind: 'unknown', source: runtimePath() };
+    });
+  }
+  private async assertSandbox(repo: Repo, isAutoMaintenance: boolean): Promise<void> {
+    await assertSandboxForExecution(repo, {
+      isAutoMaintenance,
+      probe: this.sandboxProbe,
     });
   }
   private onMaintenanceRuleUpdated(rule: MaintenanceRule) {
@@ -849,6 +862,15 @@ export class Engine {
             this.maintenance.settle(message, fault);
             throw fault;
           }
+          try {
+            await this.assertSandbox(this.store.repo(message.maintenanceOrigin.repoId), true);
+          } catch (error) {
+            if (isSandboxHoldFault(error)) {
+              this.store.updateMessage(message.id, { status: 'failed', draftStatus: 'failed' });
+              this.maintenance.settle(message, error);
+            }
+            throw error;
+          }
         }
         this.store.updateMessage(message.id, {
           status: 'running',
@@ -1189,6 +1211,17 @@ export class Engine {
         );
         return this.store.get('recovery', current.id);
       }
+      try {
+        await this.assertSandbox(this.store.repo(recoverySource.maintenanceOrigin.repoId), true);
+      } catch (error) {
+        if (isSandboxHoldFault(error)) {
+          this.store.finishRecovery(current.id, 'cancelled');
+          this.store.updateMessage(recoverySource.id, { status: 'failed', draftStatus: 'failed' });
+          this.maintenance.settle(recoverySource, error);
+          return this.store.get('recovery', current.id);
+        }
+        throw error;
+      }
     }
     const oldRun = this.store.get('run', item.oldRunId);
     if (!oldRun) return this.store.get('recovery', item.id);
@@ -1221,6 +1254,27 @@ export class Engine {
       }
     }
     if (task && oldRun.role !== 'pm') {
+      try {
+        await this.assertSandbox(this.store.repo(task.repoId), !!task.maintenanceOrigin);
+      } catch (error) {
+        if (isSandboxHoldFault(error)) {
+          if (!task.pausedByUser) {
+            this.store.updateTaskControl(
+              task.id,
+              {
+                control: 'paused',
+                pausedByUser: false,
+                blocked: error.message,
+                blockedDescriptor: error.descriptor,
+              },
+              'pause',
+              { source: 'host', reason: error.descriptor?.code ?? 'sandbox_unavailable' },
+            );
+          }
+          return current;
+        }
+        throw error;
+      }
       await this.checkExternalMerge(task);
       if (externalDevelopmentHeld(this.store.task(task.id))) return current;
     }
@@ -1941,7 +1995,8 @@ export class Engine {
             this.finalize(task)
               .catch(async (e) => {
                 const maintenanceHold =
-                  e instanceof Fault && !!e.descriptor?.code?.startsWith('maintenance_');
+                  e instanceof Fault &&
+                  (!!e.descriptor?.code?.startsWith('maintenance_') || isSandboxHoldFault(e));
                 const current = this.store.task(task.id);
                 if (maintenanceHold) {
                   if (
@@ -1958,7 +2013,12 @@ export class Engine {
                         blockedDescriptor: e.descriptor,
                       },
                       'pause',
-                      { source: 'host', reason: 'maintenance_authority_invalid' },
+                      {
+                        source: 'host',
+                        reason: isSandboxHoldFault(e)
+                          ? (e.descriptor?.code ?? 'sandbox_unavailable')
+                          : 'maintenance_authority_invalid',
+                      },
                     );
                   }
                   return;
@@ -2581,6 +2641,21 @@ export class Engine {
       throw error;
     }
     this.store.assertTaskExecutable(taskId);
+    try {
+      await this.assertSandbox(this.store.repo(t.repoId), !!t.maintenanceOrigin);
+    } catch (error) {
+      if (isSandboxHoldFault(error)) {
+        const current = this.store.task(taskId);
+        if (!current.pausedByUser && !['done', 'cancelled'].includes(current.stage))
+          this.block(
+            taskId,
+            error.message,
+            { source: 'host', reason: error.descriptor?.code ?? 'sandbox_unavailable' },
+            error.descriptor,
+          );
+      }
+      throw error;
+    }
     assertResumeAllowed();
     const gate = this.store.clarificationGate(t.sourceMessageId);
     if (gate)

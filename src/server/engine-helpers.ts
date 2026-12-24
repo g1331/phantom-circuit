@@ -18,9 +18,11 @@ import type { Workspaces } from './workspaces.ts';
 import type {
   Message,
   MessageDescriptor,
+  Repo,
   ReviewResult,
   Role,
   Run,
+  SandboxProbeReport,
   Task,
   TaskControlContext,
 } from '../shared/types.ts';
@@ -86,6 +88,8 @@ export interface EngineOptions {
   stallMs?: number;
   /** The same command repeated this many times in a row with no edit is a loop (default 5). */
   loopRepeats?: number;
+  /** Optional injectable sandbox probe for container availability enforcement tests. */
+  sandboxProbe?: () => Promise<SandboxProbeReport>;
 }
 
 /** Loop evidence from one completed item: a command signature, an edit, or nothing relevant. */
@@ -399,4 +403,5 @@ export interface EngineHost {
   deliverCompletion(task: Task): Promise<void>;
   cleanupCompleted(task: Task): Promise<void>;
   retrospective(task: Task): Promise<void>;
+  assertSandbox(repo: Repo, isAutoMaintenance: boolean): Promise<void>;
 }

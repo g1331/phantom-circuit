@@ -1,6 +1,12 @@
 import { executionCapabilities } from '../shared/execution-profiles.ts';
 import { priorityLevels } from '../shared/priority.ts';
+import {
+  dockerSandboxConfigSchema,
+  sandboxModeSchema,
+  sandboxPolicySchema,
+} from '../shared/sandbox.ts';
 import { z } from 'zod';
+export { dockerSandboxConfigSchema, sandboxModeSchema, sandboxPolicySchema };
 export const priorityUpdateInput = z
   .object({
     taskId: z.string().min(1),

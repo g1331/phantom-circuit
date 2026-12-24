@@ -2,6 +2,14 @@ import type { ExternalMessageOrigin } from './intake.ts';
 import type { MaintenanceAuthorization } from './maintenance.ts';
 import type { PriorityChange } from './priority.ts';
 import type {
+  DockerNetworkMode,
+  DockerSandboxConfig,
+  SandboxBackendProbe,
+  SandboxMode,
+  SandboxPolicy,
+  SandboxProbeReport,
+} from './sandbox.ts';
+import type {
   ExecutionCapability,
   ExecutionProfile,
   ExecutionProfileInput,
@@ -12,6 +20,12 @@ import type {
 } from './execution-profiles.ts';
 
 export type {
+  DockerNetworkMode,
+  DockerSandboxConfig,
+  SandboxBackendProbe,
+  SandboxMode,
+  SandboxPolicy,
+  SandboxProbeReport,
   ExecutionCapability,
   ExecutionProfile,
   ExecutionProfileInput,
@@ -134,6 +148,7 @@ export interface Repo {
   commands: Commands;
   requiredChecks: string[];
   followUpsEnabled?: boolean;
+  sandboxPolicy?: SandboxPolicy;
   milestone?: number;
   blocked?: string;
   preview?: {

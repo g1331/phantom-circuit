@@ -31,6 +31,8 @@ function healthyDeps(files: Record<string, string | true> = {}): DoctorDependenc
         return { code: 0, stdout: 'omp/19.1.0\n', stderr: '' };
       if (cmd === 'codex' && args[0] === '--version')
         return { code: 0, stdout: 'codex-cli 0.172.0\n', stderr: '' };
+      if (cmd === 'docker' && args[0] === 'version')
+        return { code: 0, stdout: '27.3.1\n', stderr: '' };
       return { code: 1, stdout: '', stderr: `unexpected command: ${cmd}` };
     },
     pathExists: async (target) => target in files,

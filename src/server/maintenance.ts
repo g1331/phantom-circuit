@@ -15,9 +15,16 @@ import {
   type MaintenanceRule,
 } from '../shared/maintenance.ts';
 import type { Message, Task } from '../shared/types.ts';
+import type { SandboxProbeReport } from '../shared/sandbox.ts';
 import { isExternalDelivery, taskDeliveryPR } from '../shared/task-history.ts';
 import { Store, Fault, id, now, redact } from './store.ts';
 import type { GitHub } from './github.ts';
+import {
+  assertSandboxForExecution,
+  checkAutoSandboxPolicy,
+  isSandboxHoldFault,
+  probeSandboxes,
+} from './sandbox.ts';
 import { isHostMergedCommit, isHostOwnedIssue, observationCandidateKey } from './store-maintenance.ts';
 
 /** Candidate kinds whose `auto` mode executes work on the shared M2/M3 lifecycle. */
@@ -59,6 +66,7 @@ export class Maintenance {
     private chat?: (message: Message) => Promise<string>,
     private onRuleUpdated?: (rule: MaintenanceRule) => void,
     private onStaleWork?: (stale: { messageIds: string[]; taskIds: string[] }) => void,
+    private sandboxProbe?: () => Promise<SandboxProbeReport>,
   ) {}
 
   rules(repoId: string) {
@@ -290,6 +298,14 @@ export class Maintenance {
     try {
       const candidates = await this.github.readMaintenanceCandidates(repo, kinds);
       const ciSnapshot = this.github.consumeMaintenanceCiSnapshot(repoId);
+      const needsDockerProbe =
+        repo.sandboxPolicy?.mode === 'docker' &&
+        rules.some(
+          (rule) => rule.mode === 'auto' && AUTOMATIC_MAINTENANCE_KINDS.includes(rule.kind),
+        );
+      const sandboxReport = needsDockerProbe
+        ? await (this.sandboxProbe ?? probeSandboxes)()
+        : undefined;
       const stale = this.store.transaction(() => {
         const previousHealth = this.store.get('maintenanceHealth', repoId);
         const inferredCi =
@@ -328,7 +344,7 @@ export class Maintenance {
           // Reads may race configuration changes. Only the exact retained version can commit.
           if (!current.some((item) => item.id === rule.id)) continue;
           for (const candidate of candidates) {
-            if (candidate.kind === rule.kind) this.observe(rule, candidate);
+            if (candidate.kind === rule.kind) this.observe(rule, candidate, sandboxReport);
           }
         }
         return invalidated;
@@ -466,7 +482,11 @@ export class Maintenance {
     });
   }
 
-  private observe(rule: MaintenanceRule, candidate: MaintenanceCandidate) {
+  private observe(
+    rule: MaintenanceRule,
+    candidate: MaintenanceCandidate,
+    sandboxReport?: SandboxProbeReport,
+  ) {
     const candidateKey = maintenanceCandidateKey(candidate);
     const storedCandidate: MaintenanceCandidate = { ...candidate, candidateKey };
     const databaseId =
@@ -638,7 +658,23 @@ export class Maintenance {
         holdReasons.push(
           `${task.pausedByUser ? '用户已暂停关联工作' : '关联工作已暂停'}：${task.title}`,
         );
-    if (!this.store.repo(rule.repoId).authorized) holdReasons.push('仓库尚未授权');
+    const repo = this.store.repo(rule.repoId);
+    if (!repo.authorized) holdReasons.push('仓库尚未授权');
+    let sandboxHold: { code: 'sandbox_required_for_auto' | 'sandbox_unavailable'; reason: string } | undefined;
+    if (rule.mode === 'auto' && AUTOMATIC_MAINTENANCE_KINDS.includes(rule.kind)) {
+      const autoSandbox = checkAutoSandboxPolicy(repo, true);
+      if (!autoSandbox.ok) {
+        holdReasons.push(autoSandbox.reason);
+        sandboxHold = { code: autoSandbox.code, reason: autoSandbox.reason };
+      } else if (autoSandbox.policy.mode === 'docker' && sandboxReport) {
+        const docker = sandboxReport.backends.find((backend) => backend.mode === 'docker');
+        if (!docker?.available) {
+          const reason = `容器沙箱不可用，拒绝回退到宿主机执行：${docker?.detail ?? 'Docker 不可用'}`;
+          holdReasons.push(reason);
+          sandboxHold = { code: 'sandbox_unavailable', reason };
+        }
+      }
+    }
     if (competingAssessment) holdReasons.push('该候选已有进行中的自动维护');
     if (!headMatchesTip) holdReasons.push('默认分支已推进到新提交');
     if (rule.mode === 'auto' && rule.kind === 'issue' && AUTOMATIC_MAINTENANCE_KINDS.includes('issue')) {
@@ -697,6 +733,9 @@ export class Maintenance {
             `处理范围：${rule.scope}`
         : '保留来源记录；先处理未满足的条件或沿已有工作继续。',
       execution: shouldQueueAuto ? 'queued' : 'observation_only',
+      ...(sandboxHold
+        ? { executionCode: sandboxHold.code, executionReason: sandboxHold.reason }
+        : {}),
       holdReasons,
       taskIds: tasks.map((task) => task.id),
     };
@@ -816,6 +855,16 @@ export class Maintenance {
       });
       if (!check.ok) {
         if (check.code === 'maintenance_admission_paused') return;
+        if (check.code === 'sandbox_required_for_auto' || check.code === 'sandbox_unavailable') {
+          this.store.put('maintenanceObservation', observation.id, {
+            ...observation,
+            execution: 'unavailable',
+            executionReason: check.reason,
+            executionCode: check.code,
+            updatedAt: now(),
+          });
+          return;
+        }
         if (
           check.staleRule ||
           [
@@ -1129,7 +1178,7 @@ export class Maintenance {
         (this.store.project(reply.projectId).admissionPaused ||
           !this.store.repo(reply.repoId).authorized ||
           (error instanceof Fault &&
-            !!error.descriptor?.code?.startsWith('maintenance_')) ||
+            (!!error.descriptor?.code?.startsWith('maintenance_') || isSandboxHoldFault(error))) ||
           (reply.purpose.kind === 'outcome' &&
             this.store.task(reply.purpose.taskId).control === 'paused' &&
             !isExternalDelivery(this.store.task(reply.purpose.taskId))));
@@ -1191,6 +1240,10 @@ export class Maintenance {
     this.store.assertMaintenanceAuthority(auth, 'assess', {
       sourceMessageId: detail.observation.messageId,
     });
+    await assertSandboxForExecution(this.store.repo(repoId), {
+      isAutoMaintenance: true,
+      probe: this.sandboxProbe,
+    });
     this.store.transaction(() => {
       if (detail.observation.messageId) {
         this.store.sourceAuthority(
@@ -1243,6 +1296,29 @@ export class Maintenance {
       for (const observation of this.store.list('maintenanceObservation')) {
         if (this.store.project(observation.projectId).admissionPaused) continue;
         if (observation.execution !== 'queued' && observation.execution !== 'assessing') continue;
+        const repo = this.store.repo(observation.repoId);
+        try {
+          await assertSandboxForExecution(repo, {
+            isAutoMaintenance: true,
+            probe: this.sandboxProbe,
+          });
+        } catch (error) {
+          if (isSandboxHoldFault(error)) {
+            this.store.transaction(() => {
+              const latest = this.store.get('maintenanceObservation', observation.id);
+              if (!latest || !['queued', 'assessing'].includes(latest.execution)) return;
+              this.store.put('maintenanceObservation', latest.id, {
+                ...latest,
+                execution: 'unavailable',
+                executionCode: error.descriptor?.code,
+                executionReason: error.message,
+                updatedAt: now(),
+              });
+            });
+            continue;
+          }
+          throw error;
+        }
         const message = this.dispatchMessage(observation.id);
         if (!message) continue;
         const recovery = this.store

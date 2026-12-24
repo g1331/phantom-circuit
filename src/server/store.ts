@@ -20,6 +20,7 @@ import {
   creationPriorityInput,
   taskInput,
   priorityUpdateInput,
+  sandboxPolicySchema,
 } from './schemas.ts';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -803,9 +804,14 @@ export class Store {
     });
   }
   createRepo(
-    input: Pick<Repo, 'projectId' | 'name' | 'path' | 'github' | 'defaultBranch' | 'authorized'>,
+    input: Pick<Repo, 'projectId' | 'name' | 'path' | 'github' | 'defaultBranch' | 'authorized'> &
+      Partial<Pick<Repo, 'sandboxPolicy'>>,
   ) {
     const p = this.project(input.projectId);
+    const sandboxPolicy =
+      input.sandboxPolicy !== undefined
+        ? sandboxPolicySchema.parse(input.sandboxPolicy)
+        : undefined;
     if (
       this.list('repo').some(
         (r) =>
@@ -816,6 +822,7 @@ export class Store {
       throw new Fault('该仓库已经接入');
     const r: Repo = {
       ...input,
+      ...(sandboxPolicy !== undefined ? { sandboxPolicy } : {}),
       id: id(),
       enabled: false,
       devLimit: 2,
@@ -841,6 +848,7 @@ export class Store {
         | 'commands'
         | 'requiredChecks'
         | 'followUpsEnabled'
+        | 'sandboxPolicy'
         | 'blocked'
         | 'milestone'
         | 'preview'
@@ -850,10 +858,28 @@ export class Store {
     const r = this.repo(key);
     if ((patch.enabled || patch.followUpsEnabled) && !(patch.authorized ?? r.authorized))
       throw new Fault('先授权此仓库的任务、PR、分支及合并操作');
-    Object.assign(r, patch);
+    const normalizedPatch =
+      patch.sandboxPolicy !== undefined
+        ? { ...patch, sandboxPolicy: sandboxPolicySchema.parse(patch.sandboxPolicy) }
+        : patch;
+    Object.assign(r, normalizedPatch);
     this.put('repo', key, r);
     this.event('repo', '仓库配置已更新', { projectId: r.projectId });
     return r;
+  }
+  saveRepoSandboxPolicy(repoId: string, policy: unknown): Repo {
+    const validated = sandboxPolicySchema.parse(policy);
+    return this.transaction(() => {
+      const repo = this.repo(repoId);
+      const updated: Repo = { ...repo, sandboxPolicy: validated };
+      this.put('repo', repo.id, updated);
+      this.event(
+        'repo',
+        `仓库执行沙箱配置已更新（mode=${validated.mode}, requireForAuto=${validated.requireForAuto ? 'true' : 'false'}）`,
+        { projectId: repo.projectId },
+      );
+      return updated;
+    });
   }
   addMessage(
     projectId: string,

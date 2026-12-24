@@ -58,7 +58,9 @@ export type HostMessageCode =
   | 'maintenance_rule_age_narrowed'
   | 'maintenance_rule_scope_changed'
   | 'maintenance_ci_head_moved'
-  | 'maintenance_ci_superseded';
+  | 'maintenance_ci_superseded'
+  | 'sandbox_required_for_auto'
+  | 'sandbox_unavailable';
 
 export type HostMessageParams = Record<string, string | number | boolean | null | undefined> & {
   status?: number;
@@ -145,6 +147,8 @@ const templates: Record<HostLocale, Partial<Record<HostMessageCode, string>>> = 
     maintenance_rule_scope_changed: '维护规则允许范围已变化，停止沿旧授权继续',
     maintenance_ci_head_moved: '默认分支已推进到新提交，停止过时的自动修复',
     maintenance_ci_superseded: '默认分支工作流已恢复通过或由新运行替代，停止过时的自动修复',
+    sandbox_required_for_auto: '该仓库要求自动维护使用容器沙箱（docker），当前未启用容器沙箱，已拒绝降级执行',
+    sandbox_unavailable: '容器沙箱不可用，拒绝回退到宿主机执行',
   },
   en: {
     bad_request: 'Invalid request',
@@ -215,6 +219,10 @@ const templates: Record<HostLocale, Partial<Record<HostMessageCode, string>>> = 
     maintenance_ci_head_moved: 'Default branch moved to a newer commit; stale CI repair held',
     maintenance_ci_superseded:
       'Default-branch workflow already passed or has a newer run; stale CI repair held',
+    sandbox_required_for_auto:
+      'Repository requires a Docker container sandbox for auto maintenance; refusing host worktree execution',
+    sandbox_unavailable:
+      'Configured Docker container sandbox is unavailable; refusing fallback to unisolated host execution',
   },
 };
 

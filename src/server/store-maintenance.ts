@@ -7,6 +7,7 @@ import {
 } from '../shared/maintenance.ts';
 import { hasImportedIssue } from '../shared/task-history.ts';
 import type { Task } from '../shared/types.ts';
+import { checkAutoSandboxPolicy } from './sandbox.ts';
 import { Fault, type StoreContext } from './store-core.ts';
 
 export type MaintenanceAuthorityPhase = 'assess' | 'create' | 'continue' | 'external_write';
@@ -361,6 +362,13 @@ export function revalidateMaintenanceAuthority(
       ok: false,
       code: 'maintenance_repo_unauthorized',
       reason: '仓库尚未授权外部写入',
+    };
+  const sandboxCheck = checkAutoSandboxPolicy(repo, true);
+  if (!sandboxCheck.ok)
+    return {
+      ok: false,
+      code: sandboxCheck.code,
+      reason: sandboxCheck.reason,
     };
   let candidate: MaintenanceCandidate;
   let observation: MaintenanceObservation;

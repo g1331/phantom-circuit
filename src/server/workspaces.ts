@@ -2,8 +2,14 @@ import { mkdir, realpath, access, readFile, lstat, readlink, readdir } from 'nod
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join, relative, isAbsolute, dirname } from 'node:path';
 import { command, shellCommand } from './process.ts';
+import {
+  assertSandboxForExecution,
+  isSandboxHoldFault,
+  runInSandbox,
+  type SandboxExec,
+} from './sandbox.ts';
 import { Store, Fault, now, redact } from './store.ts';
-import type { Repo, Task, Evidence } from '../shared/types.ts';
+import type { Repo, Task, Evidence, SandboxProbeReport } from '../shared/types.ts';
 import { commitMessage, expectedTaskBranch } from './task-naming.ts';
 import { issueFree } from '../shared/task-history.ts';
 
@@ -43,6 +49,10 @@ export interface WorkspaceRootOptions {
   legacyRoots?: readonly string[];
   /** Optional task-id to legacy root mapping supplied by the data-directory migration. */
   taskRoots?: Readonly<Record<string, string>>;
+  /** Optional injectable runner for container sandbox tests. */
+  sandboxExec?: SandboxExec;
+  /** Optional injectable sandbox probe for container availability tests. */
+  sandboxProbe?: () => Promise<SandboxProbeReport>;
 }
 
 /** One allowed tracking ref and the commit it currently points at. */
@@ -913,9 +923,34 @@ export class Workspaces {
       if ((await this.mergeHead(task)) || (await this.unmerged(task, signal)))
         throw new Fault('依赖安装前仍有未完成合并');
       await this.assertPackages(task);
-      const text = this.store.repo(task.repoId).commands.install;
+      const repo = this.store.repo(task.repoId);
+      const text = repo.commands.install;
       if (text) {
-        const r = await shellCommand(text, task.worktree!, signal);
+        await assertSandboxForExecution(repo, {
+          isAutoMaintenance: !!task.maintenanceOrigin,
+          probe: this.rootOptions.sandboxProbe,
+          exec: this.rootOptions.sandboxExec,
+        });
+        const r =
+          repo.sandboxPolicy?.mode === 'docker'
+            ? await runInSandbox(
+                repo.sandboxPolicy,
+                {
+                  worktreePath: task.worktree!,
+                  command: text,
+                  writable: true,
+                  signal,
+                  isAutoMaintenance: !!task.maintenanceOrigin,
+                  forbiddenHostPaths: [
+                    this.root,
+                    join(this.root, repo.id),
+                    join(this.root, repo.id, 'mirror.git'),
+                  ],
+                },
+                this.rootOptions.sandboxExec,
+                this.rootOptions.sandboxProbe,
+              )
+            : await shellCommand(text, task.worktree!, signal);
         if (r.code !== 0) throw new Fault(`依赖安装失败：${r.stderr || r.stdout}`);
       }
     });
@@ -968,16 +1003,42 @@ export class Workspaces {
     }
     const before = await this.git(task.worktree, ['rev-parse', 'HEAD']);
     if (task.head !== before) throw new Fault('正式验证前提交已改变');
+    await assertSandboxForExecution(repo, {
+      isAutoMaintenance: !!task.maintenanceOrigin,
+      probe: this.rootOptions.sandboxProbe,
+      exec: this.rootOptions.sandboxExec,
+    });
     const evidence: Evidence[] = [];
     for (const text of [repo.commands.build, repo.commands.test].filter(Boolean)) {
       let r;
       const started = Date.now();
       try {
         // A full suite plus browser checks overran 10 minutes while two Tasks validated in parallel.
-        r = await shellCommand(text, task.worktree, signal, 30 * 60_000);
+        r =
+          repo.sandboxPolicy?.mode === 'docker'
+            ? await runInSandbox(
+                repo.sandboxPolicy,
+                {
+                  worktreePath: task.worktree,
+                  command: text,
+                  writable: true,
+                  signal,
+                  timeoutMs: 30 * 60_000,
+                  isAutoMaintenance: !!task.maintenanceOrigin,
+                  forbiddenHostPaths: [
+                    this.root,
+                    join(this.root, repo.id),
+                    join(this.root, repo.id, 'mirror.git'),
+                  ],
+                },
+                this.rootOptions.sandboxExec,
+                this.rootOptions.sandboxProbe,
+              )
+            : await shellCommand(text, task.worktree, signal, 30 * 60_000);
       } catch (e) {
         // A pause or stop aborts the command; that is not an environment failure.
         if (signal?.aborted) throw e;
+        if (isSandboxHoldFault(e)) throw e;
         throw new Fault(`宿主正式验证环境阻塞：${String(e)}`);
       }
       evidence.push({

@@ -6,6 +6,8 @@ import { z } from 'zod';
 import { Codex } from './codex.ts';
 import { OmpBackend } from './omp.ts';
 import { bounded, redact } from './redaction.ts';
+import { probeSandboxes } from './sandbox.ts';
+import type { SandboxProbeReport } from '../shared/sandbox.ts';
 
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
 
@@ -45,6 +47,7 @@ export interface DoctorDependencies {
   readFile?: (target: string) => Promise<string>;
   probeOmp?: () => Promise<DoctorProbeSummary>;
   probeCodex?: () => Promise<DoctorProbeSummary>;
+  probeSandbox?: () => Promise<SandboxProbeReport>;
 }
 
 export interface DoctorOptions {
@@ -178,6 +181,15 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const readText = deps.readFile ?? ((target: string) => readFile(target, 'utf8'));
   const probeOmp = deps.probeOmp ?? defaultProbeOmp;
   const probeCodex = deps.probeCodex ?? defaultProbeCodex;
+  const probeSandbox =
+    deps.probeSandbox ??
+    (deps.exec
+      ? () =>
+          probeSandboxes(async (cmd, args, opts) => {
+            const result = await exec(cmd, args, opts?.timeoutMs);
+            return { ...result, truncated: false };
+          })
+      : () => probeSandboxes());
   const dataDir = options.dataDir ?? join(homedir(), '.phantom');
   const projectRoot = options.projectRoot ?? process.cwd();
   const checks: DoctorCheck[] = [];
@@ -294,6 +306,25 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     detail: codexDetail,
     ...(!codexOk ? { hint: 'Install Codex CLI or rely on OMP backend' } : {}),
   });
+
+  const sandboxReport = await probeSandbox();
+  const dockerBackend = sandboxReport.backends.find((backend) => backend.mode === 'docker');
+  checks.push(
+    dockerBackend?.available
+      ? {
+          id: 'sandbox',
+          label: 'Execution sandbox',
+          status: 'pass',
+          detail: `worktree available (non-container); docker ${dockerBackend.version ?? 'available'}`,
+        }
+      : {
+          id: 'sandbox',
+          label: 'Execution sandbox',
+          status: 'warn',
+          detail: `worktree available (non-container); docker unavailable (${sanitizeOutput(dockerBackend?.detail ?? 'not detected')})`,
+          hint: 'Install and start Docker to enable container-isolated execution and fail-closed auto-mode sandboxing',
+        },
+  );
 
   const distIndex = join(projectRoot, 'dist', 'index.html');
   const distBuilt = await pathExists(distIndex);

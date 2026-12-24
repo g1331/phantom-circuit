@@ -13,6 +13,7 @@ import { FollowUps } from './follow-ups.ts';
 import { Previews } from './preview.ts';
 import { Codex } from './codex.ts';
 import { runDoctor } from './doctor.ts';
+import { probeSandboxes } from './sandbox.ts';
 import { OmpBackend } from './omp.ts';
 import {
   AgentRuntime,
@@ -31,6 +32,7 @@ import type {
   ClarificationAnswer,
   ProfileMode,
   ProfileName,
+  SandboxProbeReport,
   TaskControlContext,
 } from '../shared/types.ts';
 import type { AgentBackend } from './agent-backend.ts';
@@ -43,6 +45,7 @@ import {
   limit,
   profileSchema,
   profileSetSchema,
+  sandboxPolicySchema,
 } from './schemas.ts';
 import { runtimePath } from './runtime-paths.ts';
 import { taskTiming } from '../shared/run-timing.ts';
@@ -156,6 +159,7 @@ export function createApp(
   options: {
     logger?: import('fastify').FastifyServerOptions['logger'];
     devFrontend?: boolean;
+    probeSandboxes?: () => Promise<SandboxProbeReport>;
   } = {},
 ) {
   const providers = new Providers(store, createCodex);
@@ -418,6 +422,7 @@ export function createApp(
       probeAgents: probe === '1' || probe === 'true',
     });
   });
+  app.get('/api/sandbox/probe', async () => (options.probeSandboxes ?? probeSandboxes)());
   app.get('/api/projects/:id/messages', async (req) => {
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const query = z
@@ -731,6 +736,7 @@ export function createApp(
         path: z.string().min(1),
         github: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
         authorized: z.boolean(),
+        sandboxPolicy: sandboxPolicySchema.optional(),
       })
       .strict()
       .parse(req.body);
@@ -767,12 +773,18 @@ export function createApp(
         commands: commandSchema.optional(),
         requiredChecks: z.array(z.string()).optional(),
         followUpsEnabled: z.boolean().optional(),
+        sandboxPolicy: sandboxPolicySchema.optional(),
       })
       .strict()
       .parse(req.body);
     if (b.authorized === false && store.activeRuns().some((r) => r.repoId === id))
       throw new Fault('先暂停在途任务，再撤销授权');
     return store.patchRepo(id, { ...b, ...(b.authorized === false ? { enabled: false } : {}) });
+  });
+  app.put('/api/repos/:id/sandbox', async (req) => {
+    const { id } = z.object({ id: z.string() }).parse(req.params);
+    const policy = sandboxPolicySchema.parse(req.body);
+    return store.saveRepoSandboxPolicy(id, policy);
   });
   app.post('/api/projects/:id/messages', async (req, reply) => {
     const { id } = z.object({ id: z.string() }).parse(req.params);
