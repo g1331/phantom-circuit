@@ -534,6 +534,7 @@ export interface CostEstimate {
 export interface AccountAllowance {
   providerId: string;
   agentKind: AgentKind;
+  harnessId?: string;
   state: 'unknown' | 'available' | 'exhausted' | 'unavailable';
   remaining?: string;
   resetAt?: string;

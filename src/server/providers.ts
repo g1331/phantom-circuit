@@ -736,6 +736,7 @@ function normalizedAllowance(
   agentKind: AgentKind,
   providerId: string,
   value: AgentAllowance,
+  harnessId?: string,
 ): NormalizedAllowance {
   const safe = safeAgentAllowance(value);
   const exhausted = safe.status === 'available' && safe.rateLimits?.ordinaryUsageAllowed === false;
@@ -745,6 +746,7 @@ function normalizedAllowance(
   return {
     providerId,
     agentKind,
+    ...(harnessId ? { harnessId } : {}),
     state,
     status: state,
     capturedAt: now(),
@@ -773,14 +775,13 @@ export class AgentRuntime {
   }
 
   private make(agent: AgentKind, harnessId?: string): AgentBackend {
-    if (harnessId && this.harnessRegistry) {
+    if (this.harnessRegistry) {
       return this.harnessRegistry.createForAgent(agent, harnessId).backend;
     }
     if (agent === 'codex') return this.factories.codex();
     if (agent === 'omp') return this.factories.omp();
     if (agent === 'claude' && this.factories.claude) return this.factories.claude();
     if (agent === 'acp' && this.factories.acp) return this.factories.acp();
-    if (this.harnessRegistry) return this.harnessRegistry.createForAgent(agent, harnessId).backend;
     throw new Fault(`未配置 ${agent} 后端工厂`, 503);
   }
 
@@ -866,7 +867,8 @@ export class AgentRuntime {
     harnessId?: string,
   ): Promise<NormalizedAllowance> {
     const key = `${agent}:${harnessId ?? ''}:${providerId}`;
-    const previous = this.store.accountAllowance(agent, providerId) ?? this.allowanceCache.get(key);
+    const previous =
+      this.store.accountAllowance(agent, providerId, harnessId) ?? this.allowanceCache.get(key);
     const last = this.allowanceAt.get(key) ?? 0;
     if (!force && previous && Date.now() - last < this.throttleMs)
       return { ...structuredClone(previous), status: previous.state, stale: true };
@@ -880,7 +882,7 @@ export class AgentRuntime {
           (backend) => backend.accountAllowance(),
           harnessId,
         );
-        const normalized = normalizedAllowance(agent, providerId, value);
+        const normalized = normalizedAllowance(agent, providerId, value, harnessId);
         this.store.saveAccountAllowance(normalized);
         this.allowanceCache.set(key, normalized);
         this.allowanceAt.set(key, Date.now());
@@ -893,6 +895,7 @@ export class AgentRuntime {
           : {
               agentKind: agent,
               providerId,
+              ...(harnessId ? { harnessId } : {}),
               state: 'unknown' as const,
               status: 'unknown' as const,
               capturedAt: now(),

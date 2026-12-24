@@ -5,8 +5,9 @@ import {
 } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import {
@@ -100,6 +101,7 @@ interface AcpSessionState {
   instructionsSent: boolean;
   profile?: AgentProfile;
   allowedToolNames: Set<string>;
+  mcpServerName: string;
   ownedGrant?: McpRunGrant;
 }
 
@@ -119,14 +121,73 @@ function numberOrUndefined(value: unknown): number | undefined {
   return undefined;
 }
 
-function resolvePathWithinWorkspace(cwd: string, targetPath: string): string {
-  const root = resolve(cwd);
-  const resolved = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
-  const rel = relative(root, resolved);
+function assertWithinRoot(root: string, candidate: string, originalPath: string): void {
+  const normalizedRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+  const normalizedCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const rel = relative(normalizedRoot, normalizedCandidate);
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Fault(`路径超出分配的工作目录范围：${targetPath}`, 403);
+    throw new Fault(`路径超出分配的工作目录范围：${originalPath}`, 403);
   }
-  return resolved;
+}
+
+/**
+ * Canonical workspace confinement resistant to both `..` traversal and symlink/junction escapes.
+ */
+async function resolvePathWithinWorkspace(
+  cwd: string,
+  targetPath: string,
+  mode: 'read' | 'write',
+): Promise<string> {
+  const root = await realpath(resolve(cwd));
+  const lexical = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
+  assertWithinRoot(root, lexical, targetPath);
+
+  if (mode === 'read') {
+    const canonical = await realpath(lexical);
+    assertWithinRoot(root, canonical, targetPath);
+    return canonical;
+  }
+
+  // Write path: reject symlink target itself AND ensure every existing ancestor up to root
+  // contains no symlink escaping root, returning a canonical write destination inside root.
+  let existing = lexical;
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const info = await lstat(existing);
+      if (info.isSymbolicLink()) {
+        throw new Fault(`拒绝通过符号链接写入工作目录：${targetPath}`, 403);
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = dirname(existing);
+      if (parent === existing) break;
+      missing.unshift(relative(parent, existing));
+      existing = parent;
+    }
+  }
+
+  // Walk existing ancestors up to root and reject any symlink component within the workspace.
+  let current = existing;
+  while (
+    (process.platform === 'win32' ? current.toLowerCase() : current) !==
+    (process.platform === 'win32' ? root.toLowerCase() : root)
+  ) {
+    const info = await lstat(current);
+    if (info.isSymbolicLink()) {
+      throw new Fault(`拒绝通过符号链接目录写入工作目录：${targetPath}`, 403);
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  const canonicalExisting = await realpath(existing);
+  assertWithinRoot(root, canonicalExisting, targetPath);
+  const finalPath = missing.reduce((acc, part) => join(acc, part), canonicalExisting);
+  assertWithinRoot(root, finalPath, targetPath);
+  return finalPath;
 }
 
 function normalizeAcpUsage(raw: unknown, turnId: string): AgentUsage | undefined {
@@ -240,15 +301,14 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
 
   private childEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
+    if (this.options.env) {
+      Object.assign(env, this.options.env);
+    }
+    // Always apply configDir after user env so per-instance isolation stays authoritative.
     if (this.options.configDir) {
       const resolvedDir = resolve(this.options.configDir);
       env.ACP_CONFIG_DIR = resolvedDir;
-      if (!this.options.env?.XDG_CONFIG_HOME) {
-        env.XDG_CONFIG_HOME = resolvedDir;
-      }
-    }
-    if (this.options.env) {
-      Object.assign(env, this.options.env);
+      env.XDG_CONFIG_HOME = resolvedDir;
     }
     return env;
   }
@@ -546,7 +606,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
         }
         const session = this.sessions.get(params.sessionId);
         if (!session) throw new Fault(`未知 ACP 会话：${params.sessionId}`, 404);
-        const filePath = resolvePathWithinWorkspace(session.cwd, params.path);
+        const filePath = await resolvePathWithinWorkspace(session.cwd, params.path, 'read');
         let content = await readFile(filePath, 'utf8');
         const line = numberOrUndefined(params.line);
         const limit = numberOrUndefined(params.limit);
@@ -582,7 +642,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
           });
           return;
         }
-        const filePath = resolvePathWithinWorkspace(session.cwd, params.path);
+        const filePath = await resolvePathWithinWorkspace(session.cwd, params.path, 'write');
         await mkdir(dirname(filePath), { recursive: true });
         await writeFile(filePath, params.content, 'utf8');
         this.write({ jsonrpc: '2.0', id, result: {} });
@@ -597,18 +657,49 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
         const options = Array.isArray(params.options) ? params.options.filter(isRecord) : [];
         const toolCall = isRecord(params.toolCall) ? params.toolCall : undefined;
         const toolKind = typeof toolCall?.kind === 'string' ? toolCall.kind : 'other';
-        const toolTitle = typeof toolCall?.title === 'string' ? toolCall.title : '';
+        const toolTitle = typeof toolCall?.title === 'string' ? toolCall.title.trim() : '';
+        const mutatingOrExecKind = ['edit', 'delete', 'move', 'execute'].includes(toolKind);
         const isRegisteredHostTool =
           session !== undefined &&
+          !mutatingOrExecKind &&
           [...session.allowedToolNames].some(
-            (name) => toolTitle === name || toolTitle.endsWith(`__${name}`) || toolTitle.endsWith(`/${name}`),
+            (name) =>
+              toolTitle === name ||
+              toolTitle === `${session.mcpServerName}__${name}` ||
+              toolTitle === `mcp__${session.mcpServerName}__${name}`,
           );
+        let locationsWithinWorkspace = true;
+        if (session && !session.writable && Array.isArray(toolCall?.locations)) {
+          for (const loc of toolCall.locations) {
+            if (isRecord(loc) && typeof loc.path === 'string' && loc.path.trim()) {
+              try {
+                await resolvePathWithinWorkspace(session.cwd, loc.path, 'read');
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+                  // Lexical check for non-existent read target still must stay inside workspace.
+                  const root = await realpath(resolve(session.cwd));
+                  const lexical = isAbsolute(loc.path)
+                    ? resolve(loc.path)
+                    : resolve(root, loc.path);
+                  try {
+                    assertWithinRoot(root, lexical, loc.path);
+                  } catch {
+                    locationsWithinWorkspace = false;
+                    break;
+                  }
+                } else {
+                  locationsWithinWorkspace = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
         const permitted =
           session !== undefined &&
           (session.writable ||
-            toolKind === 'read' ||
-            toolKind === 'search' ||
-            isRegisteredHostTool);
+            isRegisteredHostTool ||
+            ((toolKind === 'read' || toolKind === 'search') && locationsWithinWorkspace));
 
         if (permitted) {
           const allowOpt =
@@ -743,6 +834,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
     const { mcpServers, ownedGrant } = await this.buildMcpServers(options, options.threadId ?? randomUUID());
     const allowedToolNames = new Set((options.tools ?? []).map((t) => t.name));
 
+    const mcpServerName = options.mcpEndpoint?.serverName ?? DEFAULT_MCP_SERVER_NAME;
     if (options.threadId?.trim()) {
       const requestedId = options.threadId.trim();
       const canLoad = this.agentCapabilities.loadSession === true;
@@ -782,6 +874,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
         instructionsSent: true,
         profile: options.profile,
         allowedToolNames,
+        mcpServerName,
         ownedGrant,
       });
       await this.maybeSetModel(requestedId, options.profile);
@@ -815,6 +908,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
       instructionsSent: false,
       profile: options.profile,
       allowedToolNames,
+      mcpServerName,
       ownedGrant,
     });
     await this.maybeSetModel(sessionId, options.profile);
@@ -862,6 +956,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
       instructionsSent: false,
       profile: options.profile,
       allowedToolNames: new Set(),
+      mcpServerName: DEFAULT_MCP_SERVER_NAME,
     });
     await this.maybeSetModel(forkedId, options.profile);
     return forkedId;
@@ -1078,10 +1173,11 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
   async modelCapabilities(): Promise<AgentModelCapability[]> {
     if (this.cachedModels.length) return this.cachedModels.map((m) => structuredClone(m));
     const wasStarted = this.child !== undefined;
+    const isolatedCwd = await mkdtemp(join(tmpdir(), 'phantom-acp-models-'));
     if (!wasStarted) await this.start();
     try {
       const created = await this.request('session/new', {
-        cwd: process.cwd(),
+        cwd: isolatedCwd,
         mcpServers: [],
       });
       if (isRecord(created) && created.models) {
@@ -1092,6 +1188,7 @@ export class AcpBackend extends EventEmitter implements AgentBackend {
       return [];
     } finally {
       if (!wasStarted) await this.stop();
+      await rm(isolatedCwd, { recursive: true, force: true }).catch(() => {});
     }
   }
 

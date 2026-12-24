@@ -618,74 +618,83 @@ export class Engine {
         : run.purpose && run.purpose !== 'collaboration'
           ? []
           : ROLE_ALLOWED_TOOLS[run.role];
-    const executionAgent: AgentRuntime = usesScopedMcp
-      ? Object.assign(Object.create(c), {
-          thread: async (threadOptions: Parameters<AgentRuntime['thread']>[0]) => {
-            const allowedTools = threadOptions.allowedTools ?? resolveRoleTools();
-            if (
-              threadOptions.tools?.length &&
-              threadOptions.toolHandler &&
-              !threadOptions.mcpEndpoint
-            ) {
-              await this.mcpHost.start();
-              const grant = this.mcpHost.registerRun({
-                runId: run.id,
-                role: run.role,
-                projectId: run.projectId,
-                taskId: run.taskId,
-                repoId: run.repoId,
-                ownerEpoch: run.ownerEpoch,
-                tools: threadOptions.tools,
-                handler: threadOptions.toolHandler,
-                signal: abort.signal,
-                verifyScope: () => {
-                  if (abort.signal.aborted || this.stopping)
-                    throw new Fault('当前 Run 已停止或暂停，工具权限已收回', 403);
-                  const liveRun = this.store.get('run', run.id);
-                  if (!liveRun || !['running', 'waiting'].includes(liveRun.status))
-                    throw new Fault('当前 Run 已结束，工具权限已失效', 403);
-                  if (run.ownerMessageId)
-                    throw new Fault('负责人问答没有宿主工具权限', 403);
-                  if (run.taskId) {
-                    const liveTask = this.store.get('task', run.taskId);
-                    if (!liveTask || ['done', 'cancelled'].includes(liveTask.stage))
-                      throw new Fault('关联任务已结束，工具权限已失效', 403);
-                    if (
-                      run.role === 'dev' &&
-                      run.ownerEpoch !== undefined &&
-                      (liveTask.ownerEpoch ?? 0) !== run.ownerEpoch
-                    )
-                      throw new Fault('工作负责人已更换，原负责人的工具权限已失效', 403);
-                  }
-                },
-                onToolStart: (callId, toolName, args) => {
-                  progress.at = Date.now();
-                  activities?.notification('item/started', {
-                    item: { id: callId, type: 'dynamicToolCall', tool: toolName, arguments: args },
-                  });
-                },
-                onToolEnd: (callId, toolName, args, outcome) => {
-                  progress.at = Date.now();
-                  activities?.notification('item/completed', {
-                    item: {
-                      id: callId,
-                      type: 'dynamicToolCall',
-                      tool: toolName,
-                      arguments: args,
-                      status: outcome.ok ? 'completed' : 'failed',
-                      ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
-                    },
-                  });
-                },
-              });
-              runGrants.push(grant);
-              return c.thread({
-                ...threadOptions,
-                allowedTools,
-                mcpEndpoint: { url: grant.url, token: grant.token, serverName: 'phantom_host' },
-              });
+    const wrapScopedThread = async (threadOptions: Parameters<AgentRuntime['thread']>[0]) => {
+      const allowedTools = threadOptions.allowedTools ?? resolveRoleTools();
+      if (
+        threadOptions.tools?.length &&
+        threadOptions.toolHandler &&
+        !threadOptions.mcpEndpoint
+      ) {
+        await this.mcpHost.start();
+        const grant = this.mcpHost.registerRun({
+          runId: run.id,
+          role: run.role,
+          projectId: run.projectId,
+          taskId: run.taskId,
+          repoId: run.repoId,
+          ownerEpoch: run.ownerEpoch,
+          tools: threadOptions.tools,
+          handler: threadOptions.toolHandler,
+          signal: abort.signal,
+          verifyScope: () => {
+            if (abort.signal.aborted || this.stopping)
+              throw new Fault('当前 Run 已停止或暂停，工具权限已收回', 403);
+            const liveRun = this.store.get('run', run.id);
+            if (!liveRun || !['running', 'waiting'].includes(liveRun.status))
+              throw new Fault('当前 Run 已结束，工具权限已失效', 403);
+            if (run.ownerMessageId) throw new Fault('负责人问答没有宿主工具权限', 403);
+            if (run.taskId) {
+              const liveTask = this.store.get('task', run.taskId);
+              if (!liveTask || ['done', 'cancelled'].includes(liveTask.stage))
+                throw new Fault('关联任务已结束，工具权限已失效', 403);
+              if (run.role !== 'pm' && liveTask.pausedByUser === true)
+                throw new Fault('任务已被用户暂停，工具权限已收回', 403);
+              if (
+                run.role === 'dev' &&
+                run.ownerEpoch !== undefined &&
+                (liveTask.ownerEpoch ?? 0) !== run.ownerEpoch
+              )
+                throw new Fault('工作负责人已更换，原负责人的工具权限已失效', 403);
             }
-            return c.thread({ ...threadOptions, allowedTools });
+          },
+          onToolStart: (callId, toolName, args) => {
+            progress.at = Date.now();
+            activities?.notification('item/started', {
+              item: { id: callId, type: 'dynamicToolCall', tool: toolName, arguments: args },
+            });
+          },
+          onToolEnd: (callId, toolName, args, outcome) => {
+            progress.at = Date.now();
+            activities?.notification('item/completed', {
+              item: {
+                id: callId,
+                type: 'dynamicToolCall',
+                tool: toolName,
+                arguments: args,
+                status: outcome.ok ? 'completed' : 'failed',
+                ...(outcome.ok ? { result: outcome.result } : { error: outcome.error }),
+              },
+            });
+          },
+        });
+        runGrants.push(grant);
+        return c.thread({
+          ...threadOptions,
+          allowedTools,
+          mcpEndpoint: { url: grant.url, token: grant.token, serverName: 'phantom_host' },
+        });
+      }
+      return c.thread({ ...threadOptions, allowedTools });
+    };
+    const executionAgent: AgentRuntime = usesScopedMcp
+      ? new Proxy(c, {
+          get(target, prop) {
+            if (prop === 'thread') return wrapScopedThread;
+            const value = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+          set(target, prop, value) {
+            return Reflect.set(target, prop, value, target);
           },
         })
       : c;

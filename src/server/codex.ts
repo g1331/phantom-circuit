@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 import type { SpawnOptionsWithoutStdio } from 'node:child_process';
+import { resolveCliCommand } from './cli-spawn.ts';
 import { command, terminate } from './process.ts';
 import { Fault, redact } from './store.ts';
 import type { Profile as Assignment } from '../shared/types.ts';
@@ -340,11 +341,11 @@ export class Codex extends EventEmitter implements AgentBackend {
     let binary = this.backendOptions.binaryPath?.trim() || 'codex';
     let args = [...(this.backendOptions.args ?? []), 'app-server', '--stdio'];
     const env: NodeJS.ProcessEnv = { ...process.env };
-    if (this.backendOptions.configDir) {
-      env.CODEX_HOME = resolve(this.backendOptions.configDir);
-    }
     if (this.backendOptions.env) {
       Object.assign(env, this.backendOptions.env);
+    }
+    if (this.backendOptions.configDir) {
+      env.CODEX_HOME = resolve(this.backendOptions.configDir);
     }
     let keyName: string | undefined;
     let secret = provider?.apiKey ?? '';
@@ -380,11 +381,16 @@ export class Codex extends EventEmitter implements AgentBackend {
       for (const [name, value] of Object.entries(config))
         args.push('-c', `${name}=${JSON.stringify(value)}`);
     } else args.push('-c', 'model_provider="openai"');
+    args.push(...featureIsolationArgs);
     if (process.platform === 'win32') {
       const lowerExt = extname(binary).toLowerCase();
       if (lowerExt === '.js' || lowerExt === '.mjs' || lowerExt === '.cjs') {
         args = [binary, ...args];
         binary = process.execPath;
+      } else if (lowerExt === '.cmd' || lowerExt === '.bat') {
+        const resolved = await resolveCliCommand(binary, args);
+        binary = resolved.binary;
+        args = resolved.args;
       } else if (lowerExt === '.exe' || isAbsolute(binary) || /[\\/]/.test(binary)) {
         // Explicit executable path supplied on HarnessInstance; spawn directly.
       } else {
@@ -397,9 +403,13 @@ export class Codex extends EventEmitter implements AgentBackend {
         args = [entry, ...args];
       }
     }
-    args.push(...featureIsolationArgs);
     if (this.launch === spawn) {
-      const versionArgs = binary === process.execPath ? [args[0], '--version'] : ['--version'];
+      const versionArgs =
+        binary === process.execPath
+          ? [args[0], '--version']
+          : binary.toLowerCase() === 'cmd.exe' && args[0] === '/d' && args[3]
+            ? ['/d', '/s', '/c', args[3], '--version']
+            : ['--version'];
       this.version = (
         await command(binary, versionArgs, undefined, undefined, 15000, true, signal)
       ).stdout

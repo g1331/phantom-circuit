@@ -2056,11 +2056,17 @@ export class Store {
   }
   saveAccountAllowance(allowance: AccountAllowance) {
     const value = structuredClone(allowance);
-    this.put('allowance', `${allowance.agentKind}:${allowance.providerId}`, value);
+    const docId = allowance.harnessId
+      ? `${allowance.agentKind}:${allowance.harnessId}:${allowance.providerId}`
+      : `${allowance.agentKind}:${allowance.providerId}`;
+    this.put('allowance', docId, value);
     return value;
   }
-  accountAllowance(agentKind: AgentKind, providerId: string) {
-    return this.get('allowance', `${agentKind}:${providerId}`);
+  accountAllowance(agentKind: AgentKind, providerId: string, harnessId?: string) {
+    const docId = harnessId
+      ? `${agentKind}:${harnessId}:${providerId}`
+      : `${agentKind}:${providerId}`;
+    return this.get('allowance', docId);
   }
   activeRuns() {
     return this.list('run').filter((r) => r.status === 'running' || r.status === 'waiting');

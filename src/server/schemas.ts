@@ -8,11 +8,71 @@ const noControlChars = (label: string) =>
     .string()
     .trim()
     .refine((value) => !/[\r\n\0]/.test(value), `${label}包含无效控制字符`);
+const safeBinaryPathSchema = noControlChars('binaryPath')
+  .min(1)
+  .max(1024)
+  .refine((value) => !value.startsWith('-'), 'binaryPath 不能以 - 开头')
+  .refine((value) => !/[&|<>^%!;`$"']/.test(value), 'binaryPath 包含不安全字符');
+
+const FORBIDDEN_HARNESS_ENV_KEYS = new Set([
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'OPENAI_API_KEY',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'PHANTOM_MCP_TOKEN',
+  'PHANTOM_MCP_URL',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'GOOGLE_API_KEY',
+  'GEMINI_API_KEY',
+  'OPENROUTER_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'NPM_TOKEN',
+  'NODE_AUTH_TOKEN',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'SHELL',
+  'BASH_ENV',
+  'ENV',
+  'ZDOTDIR',
+  'IFS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'SSL_CERT_FILE',
+  'CLAUDE_CONFIG_DIR',
+  'CODEX_HOME',
+  'OMP_CODING_AGENT_DIR',
+  'PI_CODING_AGENT_DIR',
+  'ACP_CONFIG_DIR',
+]);
+const FORBIDDEN_HARNESS_ENV_PATTERN =
+  /(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSWD|_CREDENTIAL|_PRIVATE_KEY|_AUTH)$/i;
+
+export function isForbiddenHarnessEnvKey(key: string): boolean {
+  const upper = key.trim().toUpperCase();
+  return FORBIDDEN_HARNESS_ENV_KEYS.has(upper) || FORBIDDEN_HARNESS_ENV_PATTERN.test(upper);
+}
+
 const harnessEnvSchema = z.record(
   z
     .string()
     .trim()
-    .regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, '环境变量名称无效'),
+    .regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, '环境变量名称无效')
+    .refine(
+      (key) => !isForbiddenHarnessEnvKey(key),
+      '禁止在 Harness env 中设置密钥、凭据、加载器劫持或账号目录覆盖变量（请使用 configDir）',
+    ),
   z
     .string()
     .max(4096)
@@ -28,7 +88,7 @@ export const harnessCreateSchema = z
     name: z.string().trim().min(1).max(100),
     driver: agentKindSchema,
     enabled: z.boolean().optional(),
-    binaryPath: noControlChars('binaryPath').min(1).max(1024).optional(),
+    binaryPath: safeBinaryPathSchema.optional(),
     args: z.array(noControlChars('args').max(1024)).max(64).optional(),
     configDir: noControlChars('configDir').min(1).max(1024).optional(),
     env: harnessEnvSchema.optional(),
@@ -39,7 +99,7 @@ export const harnessPatchSchema = z
   .object({
     name: z.string().trim().min(1).max(100).optional(),
     enabled: z.boolean().optional(),
-    binaryPath: noControlChars('binaryPath').min(1).max(1024).nullable().optional(),
+    binaryPath: safeBinaryPathSchema.nullable().optional(),
     args: z.array(noControlChars('args').max(1024)).max(64).nullable().optional(),
     configDir: noControlChars('configDir').min(1).max(1024).nullable().optional(),
     env: harnessEnvSchema.nullable().optional(),

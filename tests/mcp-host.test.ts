@@ -466,3 +466,223 @@ test('Engine wires McpHostServer into Claude/ACP runs and revokes token immediat
   await engine.stop();
   assert.equal(engine.mcpHost.running, false);
 });
+
+test('McpHostServer enforces Origin checks, clean 413 oversized responses, structured text redaction, and Engine Proxy + pausedByUser fencing', async (t) => {
+  const mcp = new McpHostServer();
+  const url = await mcp.start();
+  t.after(() => mcp.stop());
+
+  const grant = mcp.registerRun({
+    runId: 'run-sec-1',
+    role: 'dev',
+    projectId: 'proj-sec',
+    tools: [
+      {
+        name: 'echo_secret',
+        description: 'Return structured MCP content',
+        inputSchema: { type: 'object' },
+      },
+    ],
+    handler: async () => ({
+      content: [
+        {
+          type: 'text',
+          text: 'leak=ghp_1234567890abcdefghijklmnop1234567890',
+        },
+      ],
+    }),
+  });
+
+  // 1. Non-loopback Origin is rejected with 403
+  const badOrigin = await postMcp(
+    url,
+    { jsonrpc: '2.0', id: 1, method: 'ping' },
+    { Authorization: `Bearer ${grant.token}`, Origin: 'https://evil.example' },
+  );
+  assert.equal(badOrigin.status, 403);
+
+  // Loopback Origin is allowed
+  const okOrigin = await postMcp(
+    url,
+    { jsonrpc: '2.0', id: 2, method: 'ping' },
+    { Authorization: `Bearer ${grant.token}`, Origin: 'http://127.0.0.1:5173' },
+  );
+  assert.equal(okOrigin.status, 200);
+
+  // 2. Oversized (>2 MiB) payload cleanly returns HTTP 413 with JSON-RPC error
+  const hugePayload = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'echo_secret', arguments: { blob: 'x'.repeat(2_200_000) } },
+  });
+  const oversized = await postMcp(url, hugePayload, { Authorization: `Bearer ${grant.token}` });
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.json?.error?.code, -32000);
+
+  // 3. Structured { content: [{ type: 'text', text }] } results are redacted
+  const structuredCall = await postMcp(
+    url,
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'echo_secret', arguments: {} } },
+    { Authorization: `Bearer ${grant.token}` },
+  );
+  assert.equal(structuredCall.status, 200);
+  const returnedText = String(structuredCall.json.result.content[0].text);
+  assert.equal(returnedText.includes('ghp_1234567890'), false);
+  assert.match(returnedText, /REDACTED/i);
+
+  // 4. Engine Proxy preserves ES private fields (this === c) & pausedByUser fences non-PM tools
+  const dir = await mkdtemp(join(tmpdir(), 'phantom-engine-proxy-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  const ws = new Workspaces(dir, store);
+
+  let taskIdForPause = '';
+  let beforePauseStatus = 0;
+  let afterPauseErrorCode = 0;
+  let afterPauseErrorMessage = '';
+  let privateCounterAfterTurn = 0;
+
+  class PrivateFieldMcpAgent extends EventEmitter implements AgentBackend {
+    #internalCount = 0;
+    #endpoint?: AgentMcpEndpoint;
+    async start() {
+      this.#internalCount += 1;
+    }
+    async stop() {}
+    async dispose() {}
+    async thread(options: AgentThreadOptions) {
+      this.#internalCount += 1;
+      this.#endpoint = options.mcpEndpoint;
+      return 'claude-dev-session';
+    }
+    async forkReadOnlyThread() {
+      return 'claude-dev-fork';
+    }
+    async turn() {
+      this.#internalCount += 1;
+      privateCounterAfterTurn = this.#internalCount;
+      assert.ok(this.#endpoint, 'Expected Engine scoped MCP endpoint');
+      const before = await postMcp(
+        this.#endpoint.url,
+        { jsonrpc: '2.0', id: 20, method: 'tools/list' },
+        { Authorization: `Bearer ${this.#endpoint.token}` },
+      );
+      beforePauseStatus = before.status;
+      // Simulate user pausing the task while the dev Run is active
+      store.updateTask(taskIdForPause, { control: 'paused', pausedByUser: true });
+      const after = await postMcp(
+        this.#endpoint.url,
+        {
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: { name: 'delegate_work', arguments: {} },
+        },
+        { Authorization: `Bearer ${this.#endpoint.token}` },
+      );
+      afterPauseErrorCode = after.json?.error?.code ?? 0;
+      afterPauseErrorMessage = after.json?.error?.message ?? '';
+      return 'Done';
+    }
+    async models() {
+      return [];
+    }
+    async validate() {}
+    async createSession(): Promise<any> {
+      throw new Error('unused');
+    }
+    async resumeSession(): Promise<any> {
+      throw new Error('unused');
+    }
+    async modelCapabilities() {
+      return [];
+    }
+    async probe(): Promise<any> {
+      throw new Error('unused');
+    }
+    async accountAllowance(): Promise<any> {
+      return { status: 'unavailable' };
+    }
+    async reconcileSteer(): Promise<any> {
+      return 'unknown';
+    }
+    async prompt(): Promise<any> {
+      throw new Error('unused');
+    }
+    async steer() {}
+    async followUp() {}
+    async abort() {}
+  }
+
+  store.saveExecutionProfiles([
+    {
+      id: 'claude-dev',
+      name: 'Claude Dev',
+      agentKind: 'claude',
+      harnessId: 'harness-claude',
+      providerId: 'claude',
+      model: 'sonnet',
+      effort: 'medium',
+      capabilities: ['backend'],
+    },
+  ]);
+
+  const engine = new Engine(store, new GitHub(store), ws, dir, undefined, {
+    harnessFactories: { claude: () => new PrivateFieldMcpAgent() },
+  });
+  t.after(async () => {
+    await engine.stop();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await engine.start();
+  const project = store.createProject('Paused Fence Project', '');
+  const repo = store.createRepo({
+    projectId: project.id,
+    name: 'repo',
+    path: dir,
+    github: 'fixture/paused-fence',
+    defaultBranch: 'main',
+    authorized: true,
+  });
+  store.patchRepo(repo.id, { enabled: true, devLimit: 2 });
+  const msg = store.addMessage(project.id, 'user', 'Build feature', 'implement');
+  const task = store.createTask({
+    projectId: project.id,
+    repoId: repo.id,
+    sourceMessageId: msg.id,
+    title: 'Paused Fence Task',
+    spec: 'Spec',
+    acceptance: ['Works'],
+    dependencies: [],
+    kind: 'backend',
+    complexity: 'normal',
+    priority: 0,
+  });
+  taskIdForPause = task.id;
+  const devRun = store.claimNext()!;
+
+  await (engine as any).withAgent(devRun, async (agent: AgentBackend) => {
+    const sid = await agent.thread({
+      cwd: dir,
+      profile: { model: 'sonnet', effort: 'medium' },
+      instructions: 'Dev instructions',
+      writable: true,
+      tools: [
+        {
+          name: 'delegate_work',
+          description: 'Delegate work',
+          inputSchema: { type: 'object' },
+        },
+      ],
+      toolHandler: async () => ({ ok: true }),
+    });
+    await agent.turn(sid, 'Run dev turn', { model: 'sonnet', effort: 'medium' });
+  });
+
+  assert.equal(privateCounterAfterTurn, 3, 'Proxy must preserve backend private-field receiver identity');
+  assert.equal(beforePauseStatus, 200);
+  assert.equal(afterPauseErrorCode, -32003);
+  assert.match(afterPauseErrorMessage, /暂停/);
+});

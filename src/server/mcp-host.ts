@@ -75,7 +75,7 @@ function sha256Hex(text: string): string {
 }
 
 function isAllowedHostHeader(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return true;
+  if (!hostHeader?.trim()) return false;
   const host = hostHeader.trim().toLowerCase();
   return (
     /^127\.0\.0\.1(?::\d+)?$/.test(host) ||
@@ -85,7 +85,27 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   );
 }
 
-function formatToolResult(value: unknown): { content: Array<{ type: 'text'; text: string }> } {
+function isAllowedOriginHeader(originHeader: string | undefined): boolean {
+  if (originHeader === undefined) return true;
+  if (!originHeader.trim()) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  return (
+    (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+    (hostname === '127.0.0.1' ||
+      hostname === 'localhost' ||
+      hostname === '[::1]' ||
+      hostname === '::1' ||
+      hostname === 'host.docker.internal')
+  );
+}
+
+function formatToolResult(value: unknown): { content: Array<Record<string, unknown>> } {
   if (
     isRecord(value) &&
     Array.isArray(value.content) &&
@@ -93,7 +113,15 @@ function formatToolResult(value: unknown): { content: Array<{ type: 'text'; text
       (item) => isRecord(item) && typeof item.type === 'string',
     )
   ) {
-    return value as { content: Array<{ type: 'text'; text: string }> };
+    return {
+      content: value.content.map((item) => {
+        const block = item as Record<string, unknown>;
+        return {
+          ...block,
+          ...(typeof block.text === 'string' ? { text: redact(block.text) } : {}),
+        };
+      }),
+    };
   }
   const text =
     typeof value === 'string'
@@ -317,6 +345,17 @@ export class McpHostServer {
       });
       return;
     }
+    const originHeader = Array.isArray(req.headers.origin)
+      ? req.headers.origin[0]
+      : req.headers.origin;
+    if (!isAllowedOriginHeader(originHeader)) {
+      this.sendJson(res, 403, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Forbidden Origin header' },
+      });
+      return;
+    }
     const path = (req.url ?? '/').split('?')[0];
     if (path !== '/mcp') {
       this.sendJson(res, 404, {
@@ -351,15 +390,38 @@ export class McpHostServer {
     }
     let bodyText: string;
     try {
+      const declaredLength = Number(req.headers['content-length']);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+        const err = new Error('Payload too large') as Error & { code?: string };
+        err.code = 'PAYLOAD_TOO_LARGE';
+        throw err;
+      }
       bodyText = await this.readBody(req);
     } catch (error) {
       const tooLarge = (error as { code?: string }).code === 'PAYLOAD_TOO_LARGE';
+      if (tooLarge) {
+        res.setHeader('Connection', 'close');
+        let drained = 0;
+        const drainCap = 16 * 1024 * 1024;
+        const onDrain = (chunk: Buffer) => {
+          drained += chunk.byteLength;
+          if (drained > drainCap) {
+            req.off('data', onDrain);
+            req.destroy();
+          }
+        };
+        req.on('data', onDrain);
+        req.resume();
+        req.socket?.setTimeout(2_000, () => req.destroy());
+      }
       this.sendJson(res, tooLarge ? 413 : 400, {
         jsonrpc: '2.0',
         id: null,
         error: {
           code: tooLarge ? -32000 : -32700,
-          message: tooLarge ? 'Request payload exceeds 2 MiB limit' : 'Failed to read request body',
+          message: tooLarge
+            ? 'Request payload exceeds 2 MiB limit'
+            : 'Failed to read request body',
         },
       });
       return;
@@ -584,31 +646,46 @@ export class McpHostServer {
     return new Promise((resolveBody, rejectBody) => {
       const chunks: Buffer[] = [];
       let total = 0;
-      req.on('data', (chunk: Buffer) => {
+      let rejected = false;
+      const onData = (chunk: Buffer) => {
+        if (rejected) return;
         total += chunk.byteLength;
         if (total > MAX_BODY_BYTES) {
+          rejected = true;
+          req.off('data', onData);
+          req.pause();
           const err = new Error('Payload too large') as Error & { code?: string };
           err.code = 'PAYLOAD_TOO_LARGE';
-          req.destroy();
           rejectBody(err);
           return;
         }
         chunks.push(chunk);
-      });
+      };
+      req.on('data', onData);
       req.once('end', () => {
+        if (rejected) return;
         resolveBody(Buffer.concat(chunks).toString('utf8'));
       });
-      req.once('error', rejectBody);
+      req.once('error', (error) => {
+        if (rejected) return;
+        rejectBody(error);
+      });
     });
   }
 
-  private sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  private sendJson(
+    res: ServerResponse,
+    status: number,
+    payload: unknown,
+    onFinished?: () => void,
+  ): void {
     const body = JSON.stringify(payload);
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'Content-Length': Buffer.byteLength(body, 'utf8'),
     });
-    res.end(body);
+    if (onFinished) res.end(body, onFinished);
+    else res.end(body);
   }
 }

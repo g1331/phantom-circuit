@@ -219,6 +219,10 @@ export function assertHarnessUnused(ctx: StoreContext, harnessId: string): void 
       references.push(`未完成工作 ${task.title} (${task.id}) / 负责人绑定`);
       continue;
     }
+    if (task.ownerProfile?.harnessId === harnessId) {
+      references.push(`未完成工作 ${task.title} (${task.id}) / 负责人执行配置`);
+      continue;
+    }
     if (!ownerRun && task.devThreadId) {
       const boundHarness =
         task.devThreadHarnessId ??
@@ -233,7 +237,8 @@ export function assertHarnessUnused(ctx: StoreContext, harnessId: string): void 
     const task = ctx.get('task', collab.taskId);
     if (!task || task.stage === 'done' || task.stage === 'cancelled') continue;
     const run = collab.runId ? ctx.get('run', collab.runId) : undefined;
-    if (run && runReferencesHarness(run, harnessId)) {
+    const pinnedMatch = collab.executionProfile?.harnessId === harnessId;
+    if ((run && runReferencesHarness(run, harnessId)) || pinnedMatch) {
       references.push(`未完成协作 ${collab.id} / ${task.title}`);
     }
   }
@@ -292,7 +297,10 @@ export function resolveHarnessInstance(
     .filter((item) => item.driver === driver && (!requireEnabled || item.enabled));
   if (candidates.length === 1) return structuredClone(candidates[0]);
   if (candidates.length > 1) {
-    return structuredClone(candidates[0]);
+    throw new Fault(
+      `存在多个启用的 ${driver} Harness 实例，请在执行配置中显式指定 harnessId`,
+      409,
+    );
   }
   throw new Fault(`未找到可用的 ${driver} Harness 实例，请先在 Harness 配置中添加或启用`, 409);
 }

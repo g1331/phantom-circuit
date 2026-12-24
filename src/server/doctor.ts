@@ -379,6 +379,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
       ? firstLine(ver.stdout) || `${bin} available`
       : sanitizeOutput(ver.stderr || ver.stdout || `${bin} not found`);
     let probeFailed = false;
+    let acpProbePassed = false;
     if (options.probeAgents && (installed || harness.driver === 'acp')) {
       try {
         if (harness.driver === 'acp') {
@@ -389,6 +390,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
             env: harness.env,
           });
           anyCustomOk = true;
+          acpProbePassed = true;
           detail = `${probe.version || detail}; ACP v${probe.protocolVersion ?? 1} handshake OK`;
         } else if (harness.driver === 'claude') {
           const probe = await probeClaude(harness);
@@ -402,7 +404,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     customChecks.push({
       id: `harness-${harness.id}`,
       label: `Harness: ${harness.name} (${harness.driver})`,
-      status: installed && !probeFailed ? 'pass' : 'warn',
+      status: (installed || acpProbePassed) && !probeFailed ? 'pass' : 'warn',
       detail,
     });
   }

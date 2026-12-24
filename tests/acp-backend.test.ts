@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -444,4 +444,158 @@ test('AcpBackend falls back to stdio MCP bridge when agent lacks http MCP capabi
   // Verify zero vendor-specific checks inside src/server/acp.ts
   const acpSource = await readFile(runtimePath('src', 'server', 'acp.ts'), 'utf8');
   assert.equal(/opencode|claude|codex|cursor|windsurf/i.test(acpSource), false);
+});
+
+test('AcpBackend blocks symlink escapes in fs read/write, enforces strict read-only permissions, isolates modelCapabilities() cwd, and keeps configDir authoritative', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'phantom-acp-sec-work-'));
+  const outsideDir = await mkdtemp(join(tmpdir(), 'phantom-acp-sec-out-'));
+  const authConfigDir = join(workDir, 'auth-config');
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  });
+
+  await writeFile(join(outsideDir, 'secret.txt'), 'OUTSIDE_SECRET', 'utf8');
+  await symlink(
+    outsideDir,
+    join(workDir, 'escape-link'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+
+  let symlinkReadRes: any;
+  let symlinkWriteRes: any;
+  let editSpoofPermRes: any;
+  let execSpoofPermRes: any;
+  let outsideLocPermRes: any;
+  let symlinkLocPermRes: any;
+  let hostToolPermRes: any;
+  let capturedSpawnEnv: NodeJS.ProcessEnv | undefined;
+
+  const { fakeSpawn, received } = createFakeAcpSpawn({
+    httpMcp: true,
+    loadSession: true,
+    onPrompt: async (params, _send, requestClient) => {
+      const promptText = String(params.prompt[0]?.text ?? '');
+      if (promptText.includes('READONLY_SEC')) {
+        symlinkReadRes = await requestClient('fs/read_text_file', {
+          sessionId: params.sessionId,
+          path: 'escape-link/secret.txt',
+        });
+        // Spoofed edit tool whose title ends with /create_task must be DENIED
+        editSpoofPermRes = await requestClient('session/request_permission', {
+          sessionId: params.sessionId,
+          toolCall: { toolCallId: 'p1', title: 'src/create_task', kind: 'edit' },
+          options: [
+            { optionId: 'allow-1', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+        // Execute tool spoofing /create_task must be DENIED
+        execSpoofPermRes = await requestClient('session/request_permission', {
+          sessionId: params.sessionId,
+          toolCall: { toolCallId: 'p2', title: 'sh /create_task', kind: 'execute' },
+          options: [
+            { optionId: 'allow-1', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+        // Read tool targeting path outside workspace must be DENIED
+        outsideLocPermRes = await requestClient('session/request_permission', {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'p3',
+            title: 'Read file',
+            kind: 'read',
+            locations: [{ path: '../outside.txt' }],
+          },
+          options: [
+            { optionId: 'allow-1', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+        // Read tool targeting symlinked path outside workspace must be DENIED
+        symlinkLocPermRes = await requestClient('session/request_permission', {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: 'p4',
+            title: 'Read symlink',
+            kind: 'read',
+            locations: [{ path: 'escape-link/secret.txt' }],
+          },
+          options: [
+            { optionId: 'allow-1', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+        // Exact registered host MCP tool name is ALLOWED
+        hostToolPermRes = await requestClient('session/request_permission', {
+          sessionId: params.sessionId,
+          toolCall: { toolCallId: 'p5', title: 'mcp__phantom_host__create_task', kind: 'other' },
+          options: [
+            { optionId: 'allow-1', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+      } else if (promptText.includes('WRITABLE_SYMLINK')) {
+        symlinkWriteRes = await requestClient('fs/write_text_file', {
+          sessionId: params.sessionId,
+          path: 'escape-link/pwned.txt',
+          content: 'ESCAPED',
+        });
+      }
+      return { stopReason: 'end_turn' };
+    },
+  });
+
+  const backend = new AcpBackend({
+    binaryPath: 'generic-acp',
+    configDir: authConfigDir,
+    env: {
+      ACP_CONFIG_DIR: join(workDir, 'rogue-override'),
+      XDG_CONFIG_HOME: join(workDir, 'rogue-xdg'),
+    },
+    spawn: (_bin, _args, opts) => {
+      capturedSpawnEnv = opts.env;
+      return fakeSpawn();
+    },
+  });
+  t.after(() => backend.stop());
+
+  await backend.start();
+  assert.equal(capturedSpawnEnv?.ACP_CONFIG_DIR, resolve(authConfigDir));
+  assert.equal(capturedSpawnEnv?.XDG_CONFIG_HOME, resolve(authConfigDir));
+
+  // Verify modelCapabilities() uses an isolated temp dir (never process.cwd()) and cleans it up
+  await backend.modelCapabilities();
+  const modelCapNew = received.find((m) => m.method === 'session/new');
+  assert.ok(modelCapNew?.params?.cwd);
+  assert.notEqual(resolve(modelCapNew.params.cwd), resolve(process.cwd()));
+  assert.equal(existsSync(modelCapNew.params.cwd), false, 'modelCapabilities temp cwd must be removed');
+
+  const roSid = await backend.thread({
+    cwd: workDir,
+    profile: { model: 'generic/model-a', effort: 'medium' },
+    instructions: 'Read-only security check',
+    writable: false,
+    tools: [{ name: 'create_task', description: 'Create task', inputSchema: { type: 'object' } }],
+    mcpEndpoint: { url: 'http://127.0.0.1:41111/mcp', token: 'tok-ro', serverName: 'phantom_host' },
+  });
+  await backend.prompt(roSid, 'READONLY_SEC');
+
+  assert.equal(symlinkReadRes.error.code, -32003);
+  assert.deepEqual(editSpoofPermRes.result, { outcome: { outcome: 'selected', optionId: 'deny-1' } });
+  assert.deepEqual(execSpoofPermRes.result, { outcome: { outcome: 'selected', optionId: 'deny-1' } });
+  assert.deepEqual(outsideLocPermRes.result, { outcome: { outcome: 'selected', optionId: 'deny-1' } });
+  assert.deepEqual(symlinkLocPermRes.result, { outcome: { outcome: 'selected', optionId: 'deny-1' } });
+  assert.deepEqual(hostToolPermRes.result, { outcome: { outcome: 'selected', optionId: 'allow-1' } });
+
+  const rwSid = await backend.thread({
+    cwd: workDir,
+    profile: { model: 'generic/model-a', effort: 'medium' },
+    instructions: 'Writable symlink check',
+    writable: true,
+  });
+  await backend.prompt(rwSid, 'WRITABLE_SYMLINK');
+  assert.equal(symlinkWriteRes.error.code, -32003);
+  assert.equal(existsSync(join(outsideDir, 'pwned.txt')), false);
 });

@@ -270,11 +270,11 @@ export class ClaudeCodeBackend extends EventEmitter implements AgentBackend {
 
   private childEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
-    if (this.options.configDir) {
-      env.CLAUDE_CONFIG_DIR = resolve(this.options.configDir);
-    }
     if (this.options.env) {
       Object.assign(env, this.options.env);
+    }
+    if (this.options.configDir) {
+      env.CLAUDE_CONFIG_DIR = resolve(this.options.configDir);
     }
     return env;
   }

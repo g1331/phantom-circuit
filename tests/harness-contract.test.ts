@@ -16,8 +16,9 @@ import { Engine } from '../src/server/engine.ts';
 import { GitHub } from '../src/server/github.ts';
 import { HarnessRegistry } from '../src/server/harness-registry.ts';
 import { OmpBackend, OMP_RPC_MAX_FRAME_BYTES, OMP_RPC_MAX_REASSEMBLED_BYTES } from '../src/server/omp.ts';
+import { AgentRuntime, Providers } from '../src/server/providers.ts';
 import { Previews } from '../src/server/preview.ts';
-import { Store } from '../src/server/store.ts';
+import { Fault, Store } from '../src/server/store.ts';
 import { Workspaces } from '../src/server/workspaces.ts';
 import { Collaborations } from '../src/server/collaboration.ts';
 import type { AgentBackend } from '../src/server/agent-backend.ts';
@@ -677,4 +678,242 @@ test('runDoctor reports detected claude, opencode ACP, and configured custom har
     report.checks.find((c) => c.id === 'harness-harness-acp-custom')?.detail ?? '',
     /ACP v1 handshake OK/,
   );
+});
+
+test('Harness API blocks forbidden env/binaryPath, rejects ambiguous ACP lookup, guards queued collaborations, isolates per-harness allowances, and passes custom ACP doctor probe without --version', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'phantom-harness-hardening-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  const ws = new Workspaces(dir, store);
+  const engine = new Engine(store, new GitHub(store), ws, dir);
+  const app = createApp(store, engine, new Previews(store, ws), 4317);
+  t.after(async () => {
+    await app.close();
+    await engine.stop();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const session = await app.inject({ url: '/api/session', headers: { host: '127.0.0.1:4317' } });
+  const headers = {
+    host: '127.0.0.1:4317',
+    cookie: String(session.headers['set-cookie']).split(';')[0],
+    'x-phantom-csrf': session.json().csrf,
+  };
+  const api = (method: any, url: string, payload?: any) =>
+    app.inject({ method, url: `/api${url}`, headers, ...(payload === undefined ? {} : { payload }) });
+
+  // 1. Forbidden env keys (secrets, loader/shell hijacks, isolation overrides) are rejected on POST & PATCH
+  for (const forbiddenKey of [
+    'ANTHROPIC_API_KEY',
+    'GH_TOKEN',
+    'PHANTOM_MCP_TOKEN',
+    'LD_PRELOAD',
+    'NODE_OPTIONS',
+    'PATH',
+    'CLAUDE_CONFIG_DIR',
+    'CODEX_HOME',
+    'OMP_CODING_AGENT_DIR',
+    'CUSTOM_SECRET',
+  ]) {
+    const res = await api('POST', '/harnesses', {
+      name: `Bad Env ${forbiddenKey}`,
+      driver: 'claude',
+      env: { [forbiddenKey]: 'value' },
+    });
+    assert.equal(res.statusCode, 400, `Expected 400 for forbidden env key ${forbiddenKey}`);
+  }
+
+  // Unsafe binaryPath (leading dash or shell metacharacters) is rejected
+  for (const badBin of ['--flag-injection', 'tool & calc', 'tool|cat', 'tool;rm']) {
+    const res = await api('POST', '/harnesses', {
+      name: `Bad Bin ${badBin}`,
+      driver: 'acp',
+      binaryPath: badBin,
+    });
+    assert.equal(res.statusCode, 400, `Expected 400 for unsafe binaryPath ${badBin}`);
+  }
+
+  // Safe non-secret env key succeeds, and PATCH still rejects forbidden env key
+  const acp1 = await api('POST', '/harnesses', {
+    id: 'harness-acp-1',
+    name: 'ACP Agent 1',
+    driver: 'acp',
+    binaryPath: 'acp-one',
+    args: ['serve'],
+    env: { MY_FEATURE_FLAG: '1' },
+  });
+  assert.equal(acp1.statusCode, 200, acp1.body);
+  const badPatch = await api('PATCH', '/harnesses/harness-acp-1', {
+    env: { OPENAI_API_KEY: 'sk-nope' },
+  });
+  assert.equal(badPatch.statusCode, 400);
+
+  // 2. Two enabled ACP harnesses with omitted harnessId fail explicitly with 409 (never silently pick first)
+  const acp2 = await api('POST', '/harnesses', {
+    id: 'harness-acp-2',
+    name: 'ACP Agent 2',
+    driver: 'acp',
+    binaryPath: 'acp-two',
+    args: ['serve'],
+  });
+  assert.equal(acp2.statusCode, 200, acp2.body);
+  assert.throws(
+    () => store.resolveHarnessInstance('acp', undefined),
+    (err: unknown) => err instanceof Fault && err.status === 409 && /显式指定 harnessId/.test(err.message),
+  );
+
+  // 3. Queued collaboration (pinned executionProfile.harnessId, NO runId yet) & task ownerProfile block deletion
+  const project = store.createProject('Queued Collab Delete Guard', '');
+  const repo = store.createRepo({
+    projectId: project.id,
+    name: 'repo',
+    path: dir,
+    github: 'fixture/queued-collab',
+    defaultBranch: 'main',
+    authorized: true,
+  });
+  store.patchRepo(repo.id, { enabled: true, devLimit: 2 });
+  const msg = store.addMessage(project.id, 'user', 'Do task', 'implement');
+  const task = store.createTask({
+    projectId: project.id,
+    repoId: repo.id,
+    sourceMessageId: msg.id,
+    title: 'Pinned Owner Task',
+    spec: 'Spec',
+    acceptance: ['Ok'],
+    dependencies: [],
+    kind: 'backend',
+    complexity: 'normal',
+    priority: 0,
+  });
+  store.updateTask(task.id, {
+    ownerProfile: {
+      profileName: 'ACP Owner',
+      harnessId: 'harness-acp-1',
+      responsibility: 'owner',
+      requestedCapability: 'backend',
+      scope: 'global',
+      rationale: 'Pinned owner profile for test',
+    },
+  });
+  store.put('collaboration', 'collab-queued-1', {
+    id: 'collab-queued-1',
+    taskId: task.id,
+    projectId: project.id,
+    ownerRunId: 'run-owner-1',
+    requestKey: 'req-queued-1',
+    objective: 'Queued check',
+    profile: 'fullstack',
+    mode: 'read',
+    status: 'queued',
+    executionProfile: {
+      profileName: 'ACP Collab',
+      harnessId: 'harness-acp-2',
+      responsibility: 'collaborator',
+      requestedCapability: 'research',
+      scope: 'global',
+      rationale: 'Pinned collaboration profile for test',
+    },
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  assert.equal((await api('DELETE', '/harnesses/harness-acp-1')).statusCode, 409);
+  assert.equal((await api('DELETE', '/harnesses/harness-acp-2')).statusCode, 409);
+
+  // 4. AgentRuntime uses edited built-in harness & isolates per-harness account allowances
+  const codexWork = store.createHarness({
+    id: 'harness-codex-work',
+    name: 'Codex Work',
+    driver: 'codex',
+    configDir: join(dir, 'codex-work'),
+  });
+  store.updateHarness('harness-codex', { configDir: join(dir, 'codex-default-edited') });
+  const createdConfigDirs: Array<string | undefined> = [];
+  const registry = new HarnessRegistry({
+    store,
+    dataDir: dir,
+    factories: {
+      codex: (instance) => {
+        createdConfigDirs.push(instance.configDir);
+        const stub = new EventEmitter() as unknown as AgentBackend;
+        Object.assign(stub, {
+          start: async () => {},
+          stop: async () => {},
+          dispose: async () => {},
+          accountAllowance: async () => ({
+            status: 'available',
+            rateLimits: {
+              ordinaryUsageAllowed: instance.id === 'harness-codex-work' ? false : true,
+            },
+          }),
+          modelCapabilities: async () => [],
+        });
+        return stub;
+      },
+    },
+  });
+  const providers = new Providers(store);
+  const runtime = new AgentRuntime(
+    store,
+    providers,
+    {
+      codex: () => {
+        throw new Error('Should route through HarnessRegistry, not static factory');
+      },
+      omp: () => {
+        throw new Error('unused');
+      },
+    },
+    { harnesses: registry },
+  );
+
+  const defaultAllowance = await runtime.allowance('codex', 'codex', true, 'harness-codex');
+  const workAllowance = await runtime.allowance('codex', 'codex', true, codexWork.id);
+  assert.equal(defaultAllowance.state, 'available');
+  assert.equal(workAllowance.state, 'exhausted');
+  assert.equal(store.accountAllowance('codex', 'codex', 'harness-codex')?.state, 'available');
+  assert.equal(store.accountAllowance('codex', 'codex', codexWork.id)?.state, 'exhausted');
+  // Calling without harnessId also routes through edited harness-codex
+  await runtime.models('codex', 'codex');
+  assert.ok(createdConfigDirs.includes(join(dir, 'codex-default-edited')));
+
+  // 5. Doctor marks custom ACP harness as pass when --version fails but ACP probe handshake succeeds
+  const doctorReport = await runDoctor({
+    dataDir: join(dir, 'doctor-data'),
+    projectRoot: dir,
+    probeAgents: true,
+    harnesses: [
+      {
+        id: 'harness-acp-noversion',
+        name: 'No-Version ACP',
+        driver: 'acp',
+        enabled: true,
+        binaryPath: 'no-version-acp',
+        args: ['serve'],
+        authMode: 'native_subscription',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+    deps: {
+      nodeVersion: 'v24.19.0',
+      platform: 'linux',
+      exec: async (cmd, args) => {
+        if (cmd === 'git') return { code: 0, stdout: 'git version 2.45.0\n', stderr: '' };
+        if (cmd === 'gh' && args[0] === '--version') return { code: 0, stdout: 'gh version 2.80.0\n', stderr: '' };
+        if (cmd === 'gh' && args[0] === 'auth') return { code: 0, stdout: 'Logged in\n', stderr: '' };
+        if (cmd === 'omp') return { code: 0, stdout: 'omp/19.8.9\n', stderr: '' };
+        if (cmd === 'codex') return { code: 0, stdout: 'codex-cli 0.180.0\n', stderr: '' };
+        return { code: 1, stdout: '', stderr: 'unknown flag --version' };
+      },
+      pathExists: async () => true,
+      readFile: async () => JSON.stringify({ port: 4317 }),
+      probeOmp: async () => ({ models: 1, allowance: 'unavailable' }),
+      probeCodex: async () => ({ models: 1, allowance: 'available' }),
+      probeAcp: async () => ({ models: 1, protocol: 'acp', protocolVersion: 1, version: 'NoVerACP 1.0' }),
+    },
+  });
+  const customCheck = doctorReport.checks.find((c) => c.id === 'harness-harness-acp-noversion');
+  assert.equal(customCheck?.status, 'pass');
+  assert.match(customCheck?.detail ?? '', /ACP v1 handshake OK/);
 });

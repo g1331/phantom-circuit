@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
 import { ClaudeCodeBackend } from '../src/server/claude.ts';
+import { resolveCliCommand, resolveWindowsCmdShim } from '../src/server/cli-spawn.ts';
 import { AgentTurnError } from '../src/server/agent-backend.ts';
 import { Fault } from '../src/server/store-core.ts';
 
@@ -443,4 +444,66 @@ test('ClaudeCodeBackend handles abort cleanly and performs read-only probe() wit
   assert.equal(execCalls[0].configDir, resolve(join(dir, 'acct-b')));
   assert.equal(execCalls[1].configDir, resolve(join(dir, 'acct-b')));
   assert.ok(probe.models.some((m) => m.id === 'sonnet'));
+});
+
+test('cli-spawn resolves Windows .cmd shims directly without cmd.exe and rejects unsafe fallback; ClaudeCodeBackend keeps configDir authoritative over env', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'phantom-cli-shim-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. npm-style JS .cmd shim resolves directly to process.execPath + script.js
+  const scriptPath = join(dir, 'cli-entry.js');
+  await writeFile(scriptPath, 'console.log("ok");\n', 'utf8');
+  const jsShimPath = join(dir, 'tool-js.cmd');
+  await writeFile(
+    jsShimPath,
+    '@ECHO off\r\n"%_prog%"  "%dp0%\\cli-entry.js" %*\r\n',
+    'utf8',
+  );
+  const resolvedJs = resolveWindowsCmdShim(jsShimPath, ['-p', 'line1\nline2 & echo hi']);
+  assert.deepEqual(resolvedJs, {
+    binary: process.execPath,
+    args: [resolve(scriptPath), '-p', 'line1\nline2 & echo hi'],
+  });
+
+  // 2. Native .exe .cmd shim resolves directly to the .exe binary
+  const exePath = join(dir, 'native-cli.exe');
+  await writeFile(exePath, 'MZ', 'utf8');
+  const exeShimPath = join(dir, 'tool-exe.cmd');
+  await writeFile(exeShimPath, '@ECHO off\r\n"%dp0%\\native-cli.exe" %*\r\n', 'utf8');
+  const resolvedExe = resolveWindowsCmdShim(exeShimPath, ['acp']);
+  assert.deepEqual(resolvedExe, {
+    binary: resolve(exePath),
+    args: ['acp'],
+  });
+
+  // 3. Unresolvable .cmd shim on Windows rejects multiline / shell metachar args instead of cmd.exe injection
+  if (process.platform === 'win32') {
+    const opaqueShim = join(dir, 'opaque.cmd');
+    await writeFile(opaqueShim, '@ECHO off\r\necho custom-wrapper\r\n', 'utf8');
+    await assert.rejects(
+      () => resolveCliCommand(opaqueShim, ['-p', 'hello\n& calc.exe']),
+      (err: unknown) => err instanceof Fault && err.status === 409,
+    );
+    const safeResolved = await resolveCliCommand(opaqueShim, ['--version']);
+    assert.equal(safeResolved.binary, 'cmd.exe');
+  }
+
+  // 4. ClaudeCodeBackend gives configDir strict precedence over env.CLAUDE_CONFIG_DIR
+  const authoritativeDir = join(dir, 'authoritative-claude');
+  let observedConfigDir: string | undefined;
+  const backend = new ClaudeCodeBackend({
+    configDir: authoritativeDir,
+    env: { CLAUDE_CONFIG_DIR: join(dir, 'spoofed-claude') },
+    exec: async (_bin, args, opts) => {
+      observedConfigDir = opts?.env?.CLAUDE_CONFIG_DIR;
+      if (args[0] === '--version') return { code: 0, stdout: '2.1.319 (Claude Code)\n', stderr: '' };
+      return {
+        code: 0,
+        stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }),
+        stderr: '',
+      };
+    },
+  });
+  await backend.probe();
+  assert.equal(observedConfigDir, resolve(authoritativeDir));
 });

@@ -3,10 +3,11 @@ import {
   type ChildProcessWithoutNullStreams,
   type SpawnOptionsWithoutStdio,
 } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { extname, isAbsolute } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, extname, isAbsolute, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { command, terminate } from './process.ts';
+import { Fault } from './store-core.ts';
 
 export interface ResolvedCliCommand {
   binary: string;
@@ -14,9 +15,70 @@ export interface ResolvedCliCommand {
 }
 
 /**
+ * Characters interpreted specially by `cmd.exe /d /s /c` (command separators, pipes,
+ * redirections, env expansion, quotes, or newlines that truncate arguments).
+ */
+const CMD_METACHARS = /[\r\n\0&|<>^%!"`]/;
+
+/**
+ * Resolve an npm/pnpm/volta `.cmd`/`.bat` shim on Windows directly to its underlying
+ * `.exe` or Node `.js`/`.mjs`/`.cjs` entrypoint so we never route arbitrary/multi-line
+ * CLI arguments through `cmd.exe /c`.
+ */
+export function resolveWindowsCmdShim(
+  cmdPath: string,
+  args: string[],
+): ResolvedCliCommand | undefined {
+  let content: string;
+  try {
+    content = readFileSync(cmdPath, 'utf8').slice(0, 16_384);
+  } catch {
+    return undefined;
+  }
+  const baseDir = dirname(cmdPath);
+
+  // Match relative shim targets like `"%dp0%\node_modules\...\bin\cli.exe"` or `"%~dp0\...\cli.js"`
+  const relativeRe = /"%(?:~)?dp0%[\\/]([^"\r\n]+?\.(?:exe|js|mjs|cjs))"/gi;
+  for (const match of content.matchAll(relativeRe)) {
+    const candidate = resolve(baseDir, match[1]);
+    if (!existsSync(candidate)) continue;
+    const ext = extname(candidate).toLowerCase();
+    if (ext === '.exe') return { binary: candidate, args };
+    return { binary: process.execPath, args: [candidate, ...args] };
+  }
+
+  // Match absolute executable or script targets inside custom shims
+  const absoluteRe = /"([A-Za-z]:[\\/][^"\r\n]+?\.(?:exe|js|mjs|cjs))"/gi;
+  for (const match of content.matchAll(absoluteRe)) {
+    const candidate = match[1];
+    if (/\\node\.exe$/i.test(candidate)) continue;
+    if (!existsSync(candidate)) continue;
+    const ext = extname(candidate).toLowerCase();
+    if (ext === '.exe') return { binary: candidate, args };
+    return { binary: process.execPath, args: [candidate, ...args] };
+  }
+
+  return undefined;
+}
+
+function safeCmdFallback(cmdPath: string, args: string[]): ResolvedCliCommand {
+  if (CMD_METACHARS.test(cmdPath)) {
+    throw new Fault('Windows .cmd 启动路径包含不安全字符，已拒绝通过 cmd.exe 执行', 409);
+  }
+  if (args.some((arg) => CMD_METACHARS.test(arg))) {
+    throw new Fault(
+      '无法将 Windows .cmd 包装脚本解析为直接可执行文件，且参数包含换行或 shell 元字符，已拒绝通过 cmd.exe 执行；请在 Harness 配置中指定 .exe 或 .js 入口路径',
+      409,
+    );
+  }
+  return { binary: 'cmd.exe', args: ['/d', '/s', '/c', cmdPath, ...args] };
+}
+
+/**
  * Resolve a CLI binary for direct `spawn(..., { shell: false })` on Windows & Linux.
- * On Windows, prefers native `.exe` over `.cmd` shims; falls back to `cmd.exe /d /s /c`
- * for `.cmd`/`.bat` shims without triggering Node's DEP0190 `shell: true` warning.
+ * On Windows, prefers native `.exe`, then resolves `.cmd`/`.bat` shims directly to their
+ * underlying `.exe` or `.js` target so `cmd.exe /c` is avoided; only falls back to
+ * `cmd.exe /d /s /c` when every argument is free of newlines and shell metacharacters.
  */
 export async function resolveCliCommand(
   binary: string,
@@ -28,7 +90,7 @@ export async function resolveCliCommand(
     return { binary: process.execPath, args: [binary, ...args] };
   }
   if (lowerExt === '.cmd' || lowerExt === '.bat') {
-    return { binary: 'cmd.exe', args: ['/d', '/s', '/c', binary, ...args] };
+    return resolveWindowsCmdShim(binary, args) ?? safeCmdFallback(binary, args);
   }
   if (lowerExt === '.exe' || isAbsolute(binary) || /[\\/]/.test(binary)) {
     return { binary, args };
@@ -42,8 +104,14 @@ export async function resolveCliCommand(
         .filter((line) => line.length > 0 && existsSync(line));
       const exe = candidates.find((p) => extname(p).toLowerCase() === '.exe');
       if (exe) return { binary: exe, args };
+      for (const p of candidates) {
+        if (['.cmd', '.bat'].includes(extname(p).toLowerCase())) {
+          const direct = resolveWindowsCmdShim(p, args);
+          if (direct) return direct;
+        }
+      }
       const cmd = candidates.find((p) => ['.cmd', '.bat'].includes(extname(p).toLowerCase()));
-      if (cmd) return { binary: 'cmd.exe', args: ['/d', '/s', '/c', cmd, ...args] };
+      if (cmd) return safeCmdFallback(cmd, args);
       if (candidates[0]) return { binary: candidates[0], args };
     }
   } catch {
