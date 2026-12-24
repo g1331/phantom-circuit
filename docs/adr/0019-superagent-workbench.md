@@ -1,11 +1,10 @@
 # An event-driven development team with a visual workbench
 
-Status: M1, M2, M3 rule management/observation, M3 automatic Issue maintenance, and M3
-default-branch CI auto-repair (Issue #109) are implemented and verified through the host checks
-below. Full M3 acceptance remains pending isolated real-GitHub CI auto-repair acceptance on
-`acceptance/m3-ci-repair` (evidence placeholder below); M4 remains planned.
-Existing installations require an explicit update; source integration does not change a running
-service.
+Status: M1, M2 (including manageable execution profiles and dynamic hiring), and full M3
+(versioned maintenance rules, observation, automatic Issue maintenance, and default-branch CI
+auto-repair) are implemented and accepted through the host checks, independent reviews, and
+isolated live GitHub acceptance evidence below. M4 remains planned. Existing installations require
+an explicit update; source integration does not change a running service.
 
 The user wants Phantom Circuit to adopt the organizing principles of
 [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4),
@@ -489,9 +488,33 @@ introducing a second work scheduler:
   labeled result replies (`Original Issue #N` vs `Tracking Issue #N` / `Delivery PR #N`) with
   localized English rendering.
 
-Live isolated CI acceptance evidence (`acceptance/m3-ci-repair`): *Pending — to be executed and
-recorded by `@coordinator` in an isolated temporary Store/workspace instance against
-`acceptance/m3-ci-repair` before marking full M3 acceptance complete.*
+Live isolated CI acceptance evidence (`acceptance/m3-ci-repair`): ran in an isolated temporary
+Store/workspace instance against `g1331/phantom-circuit` targeting `acceptance/m3-ci-repair`
+(using manageable Codex execution profiles from Issue #115 with zero fixed role slots, while
+preserving the user's running service, `C:\Users\admin\.phantom`, and `master`):
+
+- Initial `push` workflow run
+  [#51526031095](https://github.com/g1331/phantom-circuit/actions/runs/51526031095) (`M3 isolated
+  CI acceptance`) failed at `51f061ab59fb4cbe21b7b17a777fae59dd385548` on job
+  [`m3-ci-real-acceptance`](https://github.com/g1331/phantom-circuit/actions/runs/51526031095/job/159240873569).
+- An `observe` rule (v1 `1d5b8e1a-f6ba-44d7-b314-998fc79554dc`) recorded the failing candidate
+  with `wouldAccept: true` and captured the failed job details with zero Tasks, Runs, or outbound
+  GitHub Operations.
+- Upgrading the rule to `auto` (v2 `90916d53-d92e-4758-b349-d2b6ca722623`, history `[2, 1]`)
+  admitted one CI repair Task via real Codex models (`Codex Core` `gpt-6.2-sol` for coordination
+  and ownership, `Primary Reviewer` `gpt-6.2-astra` for independent review), published tracking
+  [Issue #126](https://github.com/g1331/phantom-circuit/issues/126), opened repair
+  [PR #127](https://github.com/g1331/phantom-circuit/pull/127) at fixed revision
+  `cf54fd7c05ffe5da2d2bc12c09755dcaadf3c505`, passed local validation, real GitHub Actions
+  `pull_request` checks, independent fixed-revision review, and live pre-merge freshness
+  revalidation, and host squash-merged into `acceptance/m3-ci-repair`
+  (`271ba339ec633bc4e904ed54b2e1c28ed30c3f9d`).
+- Tracking Issue #126 closed as `completed` with exactly one confirmed Operation-ledger
+  [result reply](https://github.com/g1331/phantom-circuit/issues/126#issuecomment-8023534255);
+  the post-merge `push` workflow run
+  [#51526929164](https://github.com/g1331/phantom-circuit/actions/runs/51526929164) at
+  `271ba339ec633bc4e904ed54b2e1c28ed30c3f9d` succeeded (`conclusion: "success"`). Repeat refresh
+  and Store/Engine restart produced zero duplicate Tasks, replies, or self-trigger loops.
 
 The M3 direction and acceptance criteria below remain authoritative across all M3 increments:
 
