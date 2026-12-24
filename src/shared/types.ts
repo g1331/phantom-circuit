@@ -1,4 +1,5 @@
 import type { ExternalMessageOrigin } from './intake.ts';
+import type { HarnessDriver, HarnessInstance } from './harnesses.ts';
 import type { MaintenanceAuthorization } from './maintenance.ts';
 import type { PriorityChange } from './priority.ts';
 import type {
@@ -33,6 +34,8 @@ export type {
   ExecutionResponsibility,
   ExecutionSelection,
   ProjectExecutionProfileMode,
+  HarnessDriver,
+  HarnessInstance,
 };
 
 export type Stage =
@@ -41,7 +44,7 @@ export type RunStatus =
   'queued' | 'running' | 'waiting' | 'paused' | 'interrupted' | 'failed' | 'completed';
 /** `oncall` only names historical Runs: a validation failure now goes back to the Task's Dev. */
 export type Role = 'pm' | 'dev' | 'review' | 'oncall';
-export type AgentKind = 'omp' | 'codex';
+export type AgentKind = HarnessDriver;
 export type ProfileName = 'backend' | 'frontend' | 'fullstack' | 'complex' | 'pm' | 'review';
 export type ProfileMode = 'inherit' | 'pinned';
 export type RecoveryPolicy = 'automatic' | 'manual';
@@ -124,6 +127,7 @@ export interface Project {
   pmThreadId?: string;
   pmThreadProviderId?: string;
   pmThreadAgentKind?: AgentKind;
+  pmThreadHarnessId?: string;
   pmThreadProfileVersion?: number;
   pmThreadProfile?: Profile;
   createdAt: string;
@@ -279,6 +283,7 @@ export interface Task {
   ownerProfile?: ExecutionSelection;
   devThreadProviderId?: string;
   devThreadAgentKind?: AgentKind;
+  devThreadHarnessId?: string;
   devThreadProfileVersion?: number;
   devThreadProfile?: Profile;
   devPhase?: 'implement' | 'finalize';
@@ -444,6 +449,7 @@ export interface Run {
   /** Owner fencing epoch active when this owner Run was created. */
   ownerEpoch?: number;
   agentKind: AgentKind;
+  harnessId?: string;
   agentVersion?: string;
   provider?: Pick<Provider, 'id' | 'name' | 'kind' | 'baseUrl'>;
   model?: ModelIdentity;
@@ -490,6 +496,7 @@ export interface Run {
 export type ReviewVerdict = 'pass' | 'rework' | 'escalate' | 'needs_user';
 export interface ModelIdentity {
   agentKind: AgentKind;
+  harnessId?: string;
   providerId?: string;
   model: string;
   effort?: string;
@@ -542,6 +549,7 @@ export interface CostEstimate {
 export interface AccountAllowance {
   providerId: string;
   agentKind: AgentKind;
+  harnessId?: string;
   state: 'unknown' | 'available' | 'exhausted' | 'unavailable';
   remaining?: string;
   resetAt?: string;
@@ -733,6 +741,7 @@ export interface Snapshot {
   teamInstructions?: TeamInstructionsVersion[];
   suggestions?: InstructionSuggestion[];
   activities: PMActivity[];
+  harnesses?: HarnessInstance[];
   providers: Provider[];
   projects: Project[];
   repos: Repo[];

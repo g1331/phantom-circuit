@@ -529,6 +529,7 @@ export async function ownerAnswer(host: EngineHost, question: OwnerMessage) {
       (latestTask.ownerEpoch ?? 0) !== ownerEpoch ||
       current.threadId !== source.threadId ||
       current.agentKind !== source.agentKind ||
+      current.harnessId !== source.harnessId ||
       current.profileConfig.providerId !== source.profileConfig.providerId ||
       current.profileConfig.model !== source.profileConfig.model ||
       current.profileConfig.effort !== source.profileConfig.effort

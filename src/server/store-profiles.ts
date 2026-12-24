@@ -30,12 +30,17 @@ import type {
   Settings,
 } from '../shared/types.ts';
 import {
+  defaultHarnessIdForDriver,
+  harnessDrivers,
+} from '../shared/harnesses.ts';
+import {
   executionProfileInputSchema,
   executionProfileSchema,
   profileSetSchema,
   settingsSchema,
 } from './schemas.ts';
 import { Fault, id, type RunOptions, type StoreContext } from './store-core.ts';
+import { resolveHarnessInstance } from './store-harnesses.ts';
 
 export const profileNames = ['backend', 'frontend', 'fullstack', 'complex', 'pm', 'review'] as const;
 export type ProfileMap = Record<(typeof profileNames)[number], Profile>;
@@ -122,10 +127,12 @@ export function normalizeProfileMap(
 }
 
 export function normalizeExecutionProfile(profile: ExecutionProfile): ExecutionProfile {
+  const harnessId = profile.harnessId?.trim() || undefined;
   return {
     id: profile.id.trim(),
     name: profile.name.trim(),
     agentKind: profile.agentKind,
+    ...(harnessId ? { harnessId } : {}),
     providerId: profile.providerId.trim(),
     model: profile.model.trim(),
     effort: profile.effort.trim(),
@@ -191,6 +198,14 @@ export function validateExecutionProfile(
     throw new Fault(`执行配置「${normalized.name}」必须填写有效的 Provider 和模型`, 400);
   if (normalized.agentKind === 'codex')
     validateCodexProvider(ctx, executionProfileToRuntimeProfile(normalized), normalized.name);
+  if (normalized.harnessId) {
+    resolveHarnessInstance(ctx, normalized.agentKind, normalized.harnessId, {
+      requireEnabled: false,
+    });
+  } else if (normalized.agentKind === 'acp') {
+    const resolved = resolveHarnessInstance(ctx, 'acp', undefined, { requireEnabled: false });
+    normalized.harnessId = resolved.id;
+  }
   return normalized;
 }
 
@@ -261,6 +276,7 @@ function coordinationSignature(
   if (!result.ok) return undefined;
   return JSON.stringify([
     result.agentKind,
+    result.harnessId ?? defaultHarnessIdForDriver(result.agentKind) ?? '',
     result.profile.providerId,
     result.profile.model,
     result.profile.effort,
@@ -272,6 +288,7 @@ function invalidateProjectCoordinationThread(ctx: StoreContext, project: Project
   delete project.pmThreadId;
   delete project.pmThreadProviderId;
   delete project.pmThreadAgentKind;
+  delete project.pmThreadHarnessId;
   delete project.pmThreadProfileVersion;
   delete project.pmThreadProfile;
   ctx.put('project', project.id, project);
@@ -699,7 +716,7 @@ export function applyProjectAgentSelection(
   projectId: string,
   selection: AgentSelection,
 ) {
-  if (selection.mode === 'override' && !['omp', 'codex'].includes(selection.agent))
+  if (selection.mode === 'override' && !harnessDrivers.includes(selection.agent))
     throw new Fault('Agent 类型无效');
   return ctx.transaction(() => {
     const project = ctx.project(projectId);
@@ -860,6 +877,7 @@ export function resolveExecutionProfileOrThrow(
   request: ExecutionSelectionRequest,
 ): {
   agentKind: AgentKind;
+  harnessId?: string;
   profile: Profile;
   executionProfile: ExecutionSelection;
   profileRecord: ExecutionProfile;
@@ -872,10 +890,15 @@ export function resolveExecutionProfileOrThrow(
       detail: result.reason,
     });
   }
+  const harnessId = result.harnessId ?? defaultHarnessIdForDriver(result.agentKind);
   return {
     agentKind: result.agentKind,
+    ...(harnessId ? { harnessId } : {}),
     profile: result.profile,
-    executionProfile: result.selection,
+    executionProfile: {
+      ...result.selection,
+      ...(harnessId ? { harnessId } : {}),
+    },
     profileRecord: result.profileRecord,
   };
 }
@@ -896,16 +919,25 @@ export function resolveRunProfile(
     | 'secondaryProfile'
     | 'secondaryReviewProfile'
   > = {},
-): { agentKind: AgentKind; profile: Profile; executionProfile: ExecutionSelection } {
+): {
+  agentKind: AgentKind;
+  harnessId?: string;
+  profile: Profile;
+  executionProfile: ExecutionSelection;
+} {
   const explicitSecondary = options.secondaryProfile ?? options.secondaryReviewProfile;
   if (options.secondaryReview && explicitSecondary) {
     const project = ctx.project(projectId);
     const settings = ctx.settings();
+    const agentKind = effectiveAgent(ctx, project, settings);
+    const harnessId = defaultHarnessIdForDriver(agentKind);
     return {
-      agentKind: effectiveAgent(ctx, project, settings),
+      agentKind,
+      ...(harnessId ? { harnessId } : {}),
       profile: structuredClone(explicitSecondary),
       executionProfile: {
         profileName: explicitSecondary.model,
+        ...(harnessId ? { harnessId } : {}),
         responsibility: 'review',
         requestedCapability: 'review',
         matchedCapability: 'review',
@@ -931,6 +963,7 @@ export function resolveRunProfile(
   });
   return {
     agentKind: resolved.agentKind,
+    ...(resolved.harnessId ? { harnessId: resolved.harnessId } : {}),
     profile: resolved.profile,
     executionProfile: resolved.executionProfile,
   };

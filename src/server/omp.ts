@@ -65,6 +65,9 @@ const OWNER_DISABLED_DISCOVERY = [
 
 export interface OmpSpawnOptions {
   binary?: string;
+  binaryPath?: string;
+  args?: string[];
+  configDir?: string;
   env?: NodeJS.ProcessEnv;
   spawn?: (
     binary: string,
@@ -499,6 +502,7 @@ export class OmpRpcClient extends EventEmitter {
     await mkdir(sessionDir, { recursive: true });
     await protectPrivateDirectory(sessionDir);
     const args = [
+      ...(this.#options.args ?? []),
       '--mode',
       'rpc',
       '--session-dir',
@@ -551,8 +555,16 @@ export class OmpRpcClient extends EventEmitter {
       this.#options.spawn ??
       ((binary: string, childArgs: string[], spawnOptions: any) =>
         spawn(binary, childArgs, spawnOptions));
-    const env: NodeJS.ProcessEnv = { ...process.env, ...(this.#options.env ?? {}) };
-    const binary = this.#options.binary ?? 'omp';
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (this.#options.env) {
+      Object.assign(env, this.#options.env);
+    }
+    if (this.#options.configDir) {
+      const resolvedConfig = resolve(this.#options.configDir);
+      env.OMP_CODING_AGENT_DIR = resolvedConfig;
+      env.PI_CODING_AGENT_DIR = resolvedConfig;
+    }
+    const binary = this.#options.binaryPath?.trim() || this.#options.binary || 'omp';
     if (!this.#options.spawn) {
       this.version = (await command(binary, ['--version'], undefined, undefined, 15000)).stdout
         .trim()

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Codex, ToolSpec } from './codex.ts';
 import type { AgentBackend, AgentProfile, AgentUsage } from './agent-backend.ts';
 import type { DeliveryRuntime } from './delivery-runtime.ts';
+import type { HarnessDriverFactories } from './harness-registry.ts';
 import type { GitHub } from './github.ts';
 import type { Intake } from './intake.ts';
 import type { Maintenance } from './maintenance.ts';
@@ -90,6 +91,8 @@ export interface EngineOptions {
   loopRepeats?: number;
   /** Optional injectable sandbox probe for container availability enforcement tests. */
   sandboxProbe?: () => Promise<SandboxProbeReport>;
+  /** Optional per-driver backend factories for deterministic multi-harness tests. */
+  harnessFactories?: HarnessDriverFactories;
 }
 
 /** Loop evidence from one completed item: a command signature, an edit, or nothing relevant. */

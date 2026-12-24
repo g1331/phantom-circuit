@@ -165,6 +165,7 @@ const knownKinds = {
   inputIdentity: true,
   event: true,
   activity: true,
+  harness: true,
   provider: true,
   project: true,
   repo: true,

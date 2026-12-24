@@ -1,6 +1,7 @@
 import { RefreshCw } from 'lucide-react';
 import { ErrorText } from './error-text.tsx';
 import { useEffect, useState } from 'react';
+import { harnessDriverLabels } from '../shared/harnesses.ts';
 import type { AccountAllowance, AgentKind } from '../shared/types.ts';
 import { api } from './api.ts';
 import { useLocale } from './locale/provider.tsx';
@@ -42,7 +43,7 @@ export function AllowancePanel({ agent, providerId }: { agent: AgentKind; provid
     <section className="allowance-panel" aria-label={t('usage.allowance')}>
       <header className="allowance-head">
         <h3>
-          {t('usage.allowance')} · {agent === 'omp' ? 'OMP' : 'Codex'}
+          {t('usage.allowance')} · {harnessDriverLabels[agent] ?? agent}
         </h3>
         <span className={`allowance-state state-${current?.state ?? 'unknown'}`}>
           {current ? t(`usage.${current.state}`) : t('usage.unknown')}

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { IntakeSource, SourceInput, InputAssessment, SourceReply } from '../shared/intake.ts';
+import type { HarnessInstance } from '../shared/harnesses.ts';
 import type {
   MaintenanceAuthorization,
   MaintenanceRule,
@@ -77,6 +78,7 @@ export type Entities = {
   inputIdentity: { id: string; databaseId: number; nodeId: string };
   event: Event;
   activity: PMActivity;
+  harness: HarnessInstance;
   provider: Provider;
   project: Project;
   repo: Repo;

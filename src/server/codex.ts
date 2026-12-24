@@ -1,12 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
 import type { SpawnOptionsWithoutStdio } from 'node:child_process';
+import { resolveCliCommand } from './cli-spawn.ts';
 import { command, terminate } from './process.ts';
 import { Fault, redact } from './store.ts';
 import type { Profile as Assignment } from '../shared/types.ts';
@@ -264,15 +265,50 @@ export class CodexTurnError extends Error {
     super(message);
   }
 }
+export interface CodexBackendOptions {
+  binaryPath?: string;
+  args?: string[];
+  configDir?: string;
+  env?: Record<string, string>;
+  launch?: (
+    binary: string,
+    args: string[],
+    options: SpawnOptionsWithoutStdio,
+  ) => ChildProcessWithoutNullStreams;
+}
 export class Codex extends EventEmitter implements AgentBackend {
+  private readonly launch: (
+    binary: string,
+    args: string[],
+    options: SpawnOptionsWithoutStdio,
+  ) => ChildProcessWithoutNullStreams;
+  private readonly backendOptions: Omit<CodexBackendOptions, 'launch'>;
   constructor(
-    private launch: (
-      binary: string,
-      args: string[],
-      options: SpawnOptionsWithoutStdio,
-    ) => ChildProcessWithoutNullStreams = spawn,
+    launchOrOptions?:
+      | ((
+          binary: string,
+          args: string[],
+          options: SpawnOptionsWithoutStdio,
+        ) => ChildProcessWithoutNullStreams)
+      | CodexBackendOptions,
+    options?: Omit<CodexBackendOptions, 'launch'>,
   ) {
     super();
+    if (typeof launchOrOptions === 'function') {
+      this.launch = launchOrOptions;
+      this.backendOptions = options ?? {};
+    } else if (launchOrOptions && typeof launchOrOptions === 'object') {
+      this.launch = launchOrOptions.launch ?? spawn;
+      this.backendOptions = {
+        binaryPath: launchOrOptions.binaryPath,
+        args: launchOrOptions.args,
+        configDir: launchOrOptions.configDir,
+        env: launchOrOptions.env,
+      };
+    } else {
+      this.launch = spawn;
+      this.backendOptions = options ?? {};
+    }
   }
   private child?: ChildProcessWithoutNullStreams;
   private version?: string;
@@ -302,9 +338,15 @@ export class Codex extends EventEmitter implements AgentBackend {
     this.stopping = false;
     this.customProvider = provider !== undefined;
     this.modelProvider = provider?.id ?? 'openai';
-    let binary = 'codex';
-    let args = ['app-server', '--stdio'];
-    const env = { ...process.env };
+    let binary = this.backendOptions.binaryPath?.trim() || 'codex';
+    let args = [...(this.backendOptions.args ?? []), 'app-server', '--stdio'];
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (this.backendOptions.env) {
+      Object.assign(env, this.backendOptions.env);
+    }
+    if (this.backendOptions.configDir) {
+      env.CODEX_HOME = resolve(this.backendOptions.configDir);
+    }
     let keyName: string | undefined;
     let secret = provider?.apiKey ?? '';
     this.scrubSecret = (text) => (secret ? text.replaceAll(secret, '<REDACTED>') : text);
@@ -339,18 +381,35 @@ export class Codex extends EventEmitter implements AgentBackend {
       for (const [name, value] of Object.entries(config))
         args.push('-c', `${name}=${JSON.stringify(value)}`);
     } else args.push('-c', 'model_provider="openai"');
-    if (process.platform === 'win32') {
-      const paths = (await command('where.exe', ['codex'])).stdout.trim().split(/\r?\n/);
-      const entry = paths
-        .map((p) => join(dirname(p), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'))
-        .find(existsSync);
-      if (!entry) throw new Fault('找不到 Codex Node 入口，请检查 Codex CLI 安装', 503);
-      binary = process.execPath;
-      args = [entry, ...args];
-    }
     args.push(...featureIsolationArgs);
+    if (process.platform === 'win32') {
+      const lowerExt = extname(binary).toLowerCase();
+      if (lowerExt === '.js' || lowerExt === '.mjs' || lowerExt === '.cjs') {
+        args = [binary, ...args];
+        binary = process.execPath;
+      } else if (lowerExt === '.cmd' || lowerExt === '.bat') {
+        const resolved = await resolveCliCommand(binary, args);
+        binary = resolved.binary;
+        args = resolved.args;
+      } else if (lowerExt === '.exe' || isAbsolute(binary) || /[\\/]/.test(binary)) {
+        // Explicit executable path supplied on HarnessInstance; spawn directly.
+      } else {
+        const paths = (await command('where.exe', [binary])).stdout.trim().split(/\r?\n/);
+        const entry = paths
+          .map((p) => join(dirname(p), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'))
+          .find(existsSync);
+        if (!entry) throw new Fault('找不到 Codex Node 入口，请检查 Codex CLI 安装', 503);
+        binary = process.execPath;
+        args = [entry, ...args];
+      }
+    }
     if (this.launch === spawn) {
-      const versionArgs = binary === process.execPath ? [args[0], '--version'] : ['--version'];
+      const versionArgs =
+        binary === process.execPath
+          ? [args[0], '--version']
+          : binary.toLowerCase() === 'cmd.exe' && args[0] === '/d' && args[3]
+            ? ['/d', '/s', '/c', args[3], '--version']
+            : ['--version'];
       this.version = (
         await command(binary, versionArgs, undefined, undefined, 15000, true, signal)
       ).stdout

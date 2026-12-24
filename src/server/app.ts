@@ -14,6 +14,7 @@ import { Previews } from './preview.ts';
 import { Codex } from './codex.ts';
 import { runDoctor } from './doctor.ts';
 import { probeSandboxes } from './sandbox.ts';
+import { HarnessRegistry, type HarnessDriverFactories } from './harness-registry.ts';
 import { OmpBackend } from './omp.ts';
 import {
   AgentRuntime,
@@ -21,6 +22,7 @@ import {
   type AgentProbeResponse,
   type AgentRuntimeFactories,
 } from './providers.ts';
+import { harnessDrivers } from '../shared/harnesses.ts';
 import { bootstrapAgentSettings } from './agent-settings.ts';
 import {
   attachedHostDescriptor,
@@ -89,7 +91,7 @@ const profileModesSchema = z
   .strict();
 const agentSelectionSchema = z.union([
   z.object({ mode: z.literal('inherit') }).strict(),
-  z.object({ mode: z.literal('override'), agent: z.enum(['omp', 'codex']) }).strict(),
+  z.object({ mode: z.literal('override'), agent: z.enum(harnessDrivers) }).strict(),
 ]);
 const runtimeSchema = z
   .object({
@@ -104,6 +106,8 @@ const runtimeSchema = z
       .object({
         omp: profileSchema.nullable().optional(),
         codex: profileSchema.nullable().optional(),
+        claude: profileSchema.nullable().optional(),
+        acp: profileSchema.nullable().optional(),
       })
       .strict()
       .optional(),
@@ -156,19 +160,36 @@ export function createApp(
   engine: Engine,
   previews: Previews,
   port = 4317,
-  createCodex: () => Codex = () => new Codex(),
-  createOmp: () => AgentBackend = () => new OmpBackend(),
+  createCodex?: () => Codex,
+  createOmp?: () => AgentBackend,
   options: {
     logger?: import('fastify').FastifyServerOptions['logger'];
     devFrontend?: boolean;
     probeSandboxes?: () => Promise<SandboxProbeReport>;
+    harnessFactories?: HarnessDriverFactories;
   } = {},
 ) {
-  const providers = new Providers(store, createCodex);
-  const agents = new AgentRuntime(store, providers, {
-    codex: createCodex,
-    omp: createOmp,
-  } satisfies AgentRuntimeFactories);
+  const codexFactory = createCodex ?? (() => new Codex());
+  const ompFactory = createOmp ?? (() => new OmpBackend({ dataDir: engine.dataDir }));
+  const harnesses = new HarnessRegistry({
+    store,
+    dataDir: engine.dataDir,
+    factories: {
+      ...(createCodex ? { codex: () => createCodex() } : {}),
+      ...(createOmp ? { omp: () => createOmp() } : {}),
+      ...(options.harnessFactories ?? {}),
+    },
+  });
+  const providers = new Providers(store, codexFactory);
+  const agents = new AgentRuntime(
+    store,
+    providers,
+    {
+      codex: codexFactory,
+      omp: ompFactory,
+    } satisfies AgentRuntimeFactories,
+    { harnesses },
+  );
   // The hook is process-scoped and only replaces the untouched software seed. It never reads or
   // persists OMP credentials; API handlers below await it where settings need to be deterministic.
   const agentSettingsReady = bootstrapAgentSettings(store).catch(() => undefined);
@@ -427,9 +448,56 @@ export function createApp(
     return runDoctor({
       dataDir: engine.dataDir,
       probeAgents: probe === '1' || probe === 'true',
+      harnesses: store.listHarnesses(),
     });
   });
   app.get('/api/sandbox/probe', async () => (options.probeSandboxes ?? probeSandboxes)());
+  const harnessIdParam = (params: unknown) =>
+    z.object({ id: z.string().trim().min(1).max(100) }).parse(params).id;
+  app.get('/api/harnesses', async () => ({ harnesses: store.listHarnesses() }));
+  app.get('/api/harnesses/:id', async (req) => store.getHarness(harnessIdParam(req.params)));
+  app.post('/api/harnesses', async (req) => store.createHarness(req.body));
+  app.patch('/api/harnesses/:id', async (req) =>
+    store.updateHarness(harnessIdParam(req.params), req.body),
+  );
+  app.delete('/api/harnesses/:id', async (req) => store.deleteHarness(harnessIdParam(req.params)));
+  app.post('/api/harnesses/:id/probe', async (req) => {
+    const id = harnessIdParam(req.params);
+    try {
+      const { harness, probe } = await agents.probeHarness(id);
+      return { ok: true, available: true, harness, ...probe };
+    } catch (error) {
+      if (error instanceof Fault && error.status < 500) throw error;
+      return {
+        ok: false,
+        available: false,
+        harness: store.get('harness', id),
+        error: redact(error instanceof Error ? error.message : String(error)),
+      };
+    }
+  });
+  app.post('/api/harnesses/:id/models', async (req) => {
+    const id = harnessIdParam(req.params);
+    const body =
+      req.body === undefined || req.body === null
+        ? {}
+        : z
+            .object({ providerId: z.string().trim().min(1).max(100).optional() })
+            .strict()
+            .parse(req.body);
+    try {
+      const models = await agents.modelsForHarness(id, body.providerId);
+      return { ok: true, available: true, models };
+    } catch (error) {
+      if (error instanceof Fault && error.status < 500) throw error;
+      return {
+        ok: false,
+        available: false,
+        models: [],
+        error: redact(error instanceof Error ? error.message : String(error)),
+      };
+    }
+  });
   app.get('/api/projects/:id/messages', async (req) => {
     const { id } = z.object({ id: z.string() }).parse(req.params);
     const query = z
@@ -511,11 +579,12 @@ export function createApp(
     });
   });
   const agentParam = (params: unknown): AgentKind =>
-    z.object({ agent: z.enum(['omp', 'codex']) }).parse(params).agent;
+    z.object({ agent: z.enum(harnessDrivers) }).parse(params).agent;
   const agentQuery = (query: unknown) =>
     z
       .object({
         providerId: z.string().trim().min(1).max(100).optional(),
+        harnessId: z.string().trim().min(1).max(100).optional(),
         force: z.enum(['1', 'true']).optional(),
         locale: z.string().trim().min(1).max(20).optional(),
       })
@@ -528,9 +597,13 @@ export function createApp(
   });
   app.get('/api/agents/:agent/models', async (req) => {
     const agent = agentParam(req.params);
-    const { providerId } = agentQuery(req.query);
+    const { providerId, harnessId } = agentQuery(req.query);
     try {
-      return { models: await agents.models(agent, providerId), available: true, ok: true };
+      return {
+        models: await agents.models(agent, providerId, harnessId),
+        available: true,
+        ok: true,
+      };
     } catch (error) {
       if (error instanceof Fault && error.status < 500) throw error;
       return { models: [], ...unavailable(error) };
@@ -538,9 +611,9 @@ export function createApp(
   });
   app.get('/api/agents/:agent/probe', async (req) => {
     const agent = agentParam(req.params);
-    const { providerId } = agentQuery(req.query);
+    const { providerId, harnessId } = agentQuery(req.query);
     try {
-      const result: AgentProbeResponse = await agents.probe(agent, providerId);
+      const result: AgentProbeResponse = await agents.probe(agent, providerId, harnessId);
       return { available: true, ok: true, ...result };
     } catch (error) {
       if (error instanceof Fault && error.status < 500) throw error;
@@ -556,8 +629,9 @@ export function createApp(
         : z.object({ force: z.boolean().optional() }).strict().parse(req.body);
     return agents.allowance(
       agent,
-      query.providerId ?? (agent === 'codex' ? 'codex' : 'omp'),
+      query.providerId ?? (agent === 'codex' ? 'codex' : agent),
       query.force === '1' || query.force === 'true' || body.force === true,
+      query.harnessId,
     );
   };
   app.get('/api/agents/:agent/allowance', allowance);
@@ -1055,7 +1129,7 @@ export function createApp(
     const results = await Promise.allSettled([
       engine.github.identity(),
       (async () => {
-        const c = createCodex();
+        const c = codexFactory();
         try {
           await c.start();
           return await c.models();

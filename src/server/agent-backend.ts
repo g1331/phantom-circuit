@@ -29,6 +29,12 @@ export interface AgentImage {
   mimeType: string;
 }
 
+export interface AgentMcpEndpoint {
+  url: string;
+  token: string;
+  serverName?: string;
+}
+
 export interface AgentSessionOptions {
   cwd?: string;
   profile?: AgentProfile;
@@ -43,6 +49,8 @@ export interface AgentSessionOptions {
   allowedTools?: string[];
   tools?: AgentToolSpec[];
   toolHandler?: AgentToolHandler;
+  /** Optional host-scoped MCP server endpoint injected by Engine for MCP-native harnesses. */
+  mcpEndpoint?: AgentMcpEndpoint;
   /** Optional host callback for OMP extension UI requests. */
   onUserInput?: AgentUserInputHandler;
   dataDir?: string;
@@ -63,8 +71,10 @@ export interface AgentThreadOptions {
   threadId?: string;
   writable: boolean;
   ephemeral?: boolean;
+  allowedTools?: string[];
   tools?: AgentToolSpec[];
   toolHandler?: AgentToolHandler;
+  mcpEndpoint?: AgentMcpEndpoint;
   onUserInput?: AgentUserInputHandler;
 }
 
